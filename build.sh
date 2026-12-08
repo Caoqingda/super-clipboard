@@ -98,6 +98,9 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
 PLIST
 plutil -lint "$bundle/Contents/Info.plist"
 SIGN_ID="${CODESIGN_IDENTITY:-}"
+if [[ -z "$SIGN_ID" ]] && security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"SuperClipboardDev"'; then
+  SIGN_ID="SuperClipboardDev"
+fi
 if [[ -n "$SIGN_ID" ]]; then
   echo "Signing with certificate: $SIGN_ID"
   codesign --force --sign "$SIGN_ID" "$bundle"
@@ -116,7 +119,7 @@ if [[ -e "$install" ]]; then
     kill -TERM "$pid"
     for attempt in {1..40}; do kill -0 "$pid" 2>/dev/null || break; sleep .1; done
     if kill -0 "$pid" 2>/dev/null; then echo "Existing app is still running" >&2; exit 1; fi
-  done < <(pgrep -f "$install/Contents/MacOS/SuperClipboard" || true)
+  done < <(pgrep -f "/$name\.app/Contents/MacOS/SuperClipboard" || true)
   mv "$install" "$stage/previous.app"
 fi
 if ! ditto "$bundle" "$install"; then
@@ -124,5 +127,10 @@ if ! ditto "$bundle" "$install"; then
   [[ ! -d "$stage/previous.app" ]] || mv "$stage/previous.app" "$install"
   exit 1
 fi
+xattr -dr com.apple.quarantine "$install" 2>/dev/null || true
 echo "Installed $install"
+if [[ "${AUTO_LAUNCH:-0}" == "1" ]]; then
+  open "$install"
+  echo "Launched $install"
+fi
 
