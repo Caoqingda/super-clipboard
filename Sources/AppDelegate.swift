@@ -166,6 +166,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         mini?.model.refresh()
         NotificationCenter.default.post(name: Self.historyChanged, object: nil)
     }
+    func enqueueImageRecognition(hash: String, withOCR: Bool) {
+        clipboard?.enqueueRecognition(hash: hash, withOCR: withOCR)
+    }
     func toggleMain() {
         if main == nil { main = MainPanelController(db: db, settings: settings) }
         if main?.panel.isVisible == true { main?.hide() } else { main?.show() }

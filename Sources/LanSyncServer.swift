@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import Darwin
+import ImageIO
 import Network
 import SwiftUI
 
@@ -28,33 +29,50 @@ final class LanSyncManager: ObservableObject {
     private var peerMap: [String: LanSyncPeer] = [:]
     private var peerOnlineAt: [String: Date] = [:]
     private var revokedPeerIds: Set<String> = []
+    private var globalPhoneToMac = true
+    private var globalMacToPhone = false
     private var presenceTimer: Timer?
     private var listener: NWListener?
     private let maxBodyBytes = 50 * 1024 * 1024
+    private let idleConnectionTimeoutSeconds: Int = 15
     private var recentPushHashes: [String: Date] = [:]
 
-    init(db: DatabaseManager, settings: AppSettings) {
+    init(db: DatabaseManager, settings: AppSettings, autoStart: Bool = true) {
         self.db = db
         self.settings = settings
         ensureTokenExists()
         ensureDeviceIdExists()
         refreshNetworkIP()
         activePort = settings.value.lanSyncPort
-        phoneToMac = settings.value.lanSyncPhoneToMac
-        macToPhone = settings.value.lanSyncMacToPhone
         // Drop legacy web-page ghost peers created before X-Peer-Silent
         let filteredPeers = settings.value.lanSyncPeers.filter { !$0.id.hasPrefix("web-") }
+        var effectivePhoneToMac = settings.value.lanSyncPhoneToMac
+        var effectiveMacToPhone = settings.value.lanSyncMacToPhone
+        // Migrate existing per-peer macToPhone opt-ins so enabling global gating doesn't silently break prior bindings
+        var needsSettingsSave = filteredPeers.count != settings.value.lanSyncPeers.count
+        if !effectiveMacToPhone && filteredPeers.contains(where: { $0.macToPhone }) {
+            effectiveMacToPhone = true
+            needsSettingsSave = true
+        }
+        if !effectivePhoneToMac && filteredPeers.isEmpty {
+            effectivePhoneToMac = settings.value.lanSyncPhoneToMac
+        }
+        phoneToMac = effectivePhoneToMac
+        macToPhone = effectiveMacToPhone
+        globalPhoneToMac = effectivePhoneToMac
+        globalMacToPhone = effectiveMacToPhone
         peers = filteredPeers
         for peer in filteredPeers {
             peerMap[peer.id] = peer
         }
         revokedPeerIds = Set(settings.value.lanSyncRevokedPeerIds)
-        if filteredPeers.count != settings.value.lanSyncPeers.count {
+        if needsSettingsSave {
             var p = settings.value
             p.lanSyncPeers = filteredPeers
+            p.lanSyncMacToPhone = effectiveMacToPhone
             settings.value = p
         }
-        if settings.value.lanSyncEnabled {
+        if autoStart && settings.value.lanSyncEnabled {
             start()
         }
     }
@@ -138,21 +156,41 @@ final class LanSyncManager: ObservableObject {
     }
 
     func setPhoneToMac(_ enabled: Bool) {
-        phoneToMac = enabled
-        if settings.value.lanSyncPhoneToMac != enabled {
-            var p = settings.value
-            p.lanSyncPhoneToMac = enabled
-            settings.value = p
+        peersLock.lock()
+        globalPhoneToMac = enabled
+        peersLock.unlock()
+        let apply = {
+            self.phoneToMac = enabled
+            if self.settings.value.lanSyncPhoneToMac != enabled {
+                var p = self.settings.value
+                p.lanSyncPhoneToMac = enabled
+                self.settings.value = p
+            }
         }
+        if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
     }
 
     func setMacToPhone(_ enabled: Bool) {
-        macToPhone = enabled
-        if settings.value.lanSyncMacToPhone != enabled {
-            var p = settings.value
-            p.lanSyncMacToPhone = enabled
-            settings.value = p
+        peersLock.lock()
+        globalMacToPhone = enabled
+        peersLock.unlock()
+        let apply = {
+            self.macToPhone = enabled
+            if self.settings.value.lanSyncMacToPhone != enabled {
+                var p = self.settings.value
+                p.lanSyncMacToPhone = enabled
+                self.settings.value = p
+            }
         }
+        if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
+    }
+
+    func effectivePermissions(for peer: LanSyncPeer) -> (phoneToMac: Bool, macToPhone: Bool) {
+        peersLock.lock()
+        let gP2M = globalPhoneToMac
+        let gM2P = globalMacToPhone
+        peersLock.unlock()
+        return (gP2M && peer.phoneToMac, gM2P && peer.macToPhone)
     }
 
     func isPeerOnline(_ id: String) -> Bool {
@@ -164,10 +202,16 @@ final class LanSyncManager: ObservableObject {
     }
 
     func setPeerPhoneToMac(_ id: String, enabled: Bool) {
+        if enabled {
+            setPhoneToMac(true)
+        }
         updatePeer(id) { $0.phoneToMac = enabled }
     }
 
     func setPeerMacToPhone(_ id: String, enabled: Bool) {
+        if enabled {
+            setMacToPhone(true)
+        }
         updatePeer(id) { $0.macToPhone = enabled }
     }
 
@@ -238,7 +282,7 @@ final class LanSyncManager: ObservableObject {
         }
     }
 
-    private func resolvePeer(_ req: HTTPRequest) -> LanSyncPeer? {
+    private func resolvePeer(_ req: LanSyncHTTPRequest) -> LanSyncPeer? {
         let rawId = (req.headers["x-device-id"] ?? req.query["did"] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let peerId = rawId.isEmpty ? "ip-\(req.remoteIP)" : String(rawId.prefix(48))
@@ -446,132 +490,97 @@ final class LanSyncManager: ObservableObject {
 
     // MARK: - HTTP Connection Handling
 
-    private struct HTTPRequest {
-        let method: String
-        let path: String
-        let query: [String: String]
-        let headers: [String: String]
-        let body: Data
-        let remoteIP: String
-    }
-
     private func handleConnection(_ connection: NWConnection) {
         connection.start(queue: queue)
         let remoteIP = Self.endpointHost(connection.endpoint)
         var buffer = Data()
-        var headerEnd: Int?
-        var expectedBodyLength = 0
+        var closed = false
+
+        let timeoutTimer = DispatchSource.makeTimerSource(queue: queue)
+        func armTimeout() {
+            timeoutTimer.schedule(deadline: .now() + .seconds(idleConnectionTimeoutSeconds))
+        }
+        func finishTimer() {
+            guard !closed else { return }
+            closed = true
+            timeoutTimer.cancel()
+        }
+        timeoutTimer.setEventHandler {
+            guard !closed else { return }
+            closed = true
+            timeoutTimer.cancel()
+            connection.cancel()
+        }
+        armTimeout()
+        timeoutTimer.resume()
 
         func receiveNext() {
             connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
-                guard let self else {
+                guard let self, !closed else {
+                    finishTimer()
                     connection.cancel()
                     return
                 }
                 if let data, !data.isEmpty {
+                    armTimeout()
                     buffer.append(data)
                 }
                 if buffer.count > self.maxBodyBytes + 65536 {
-                    self.sendResponse(connection, status: 413, contentType: "application/json; charset=utf-8",
-                                      body: Data("{\"ok\":false,\"error\":\"内容超过 50MB 限制\"}".utf8))
+                    finishTimer()
+                    self.sendResponse(
+                        connection, status: 413, contentType: "application/json; charset=utf-8",
+                        body: Data("{\"ok\":false,\"error\":\"内容超过 50MB 限制\"}".utf8))
                     return
                 }
-                if headerEnd == nil, let sep = buffer.range(of: Data("\r\n\r\n".utf8)) {
-                    headerEnd = sep.upperBound
-                    let headerText = String(decoding: buffer[..<sep.lowerBound], as: UTF8.self)
-                    let lines = headerText.components(separatedBy: "\r\n")
-                    for line in lines.dropFirst() {
-                        if let colon = line.firstIndex(of: ":") {
-                            let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                            if key == "content-length" {
-                                let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                                expectedBodyLength = Int(val) ?? 0
-                                if expectedBodyLength > self.maxBodyBytes {
-                                    self.sendResponse(connection, status: 413, contentType: "application/json; charset=utf-8",
-                                                      body: Data("{\"ok\":false,\"error\":\"内容超过 50MB 限制\"}".utf8))
-                                    return
-                                }
-                            }
-                        }
-                    }
-                }
-                if let end = headerEnd {
-                    let haveBody = buffer.count - end
-                    if haveBody >= expectedBodyLength {
-                        if let req = Self.parseRequest(buffer: buffer, headerEnd: end, bodyLength: expectedBodyLength, remoteIP: remoteIP) {
-                            self.route(req, on: connection)
-                        } else {
-                            self.sendResponse(connection, status: 400, contentType: "text/plain; charset=utf-8", body: Data("Bad Request".utf8))
-                        }
+                switch LanSyncHTTPParser.parseFrame(buffer: buffer, maxBodyBytes: self.maxBodyBytes, remoteIP: remoteIP) {
+                case .complete(let req):
+                    finishTimer()
+                    self.route(req, on: connection)
+                    return
+                case .payloadTooLarge:
+                    finishTimer()
+                    self.sendResponse(
+                        connection, status: 413, contentType: "application/json; charset=utf-8",
+                        body: Data("{\"ok\":false,\"error\":\"内容超过 50MB 限制\"}".utf8))
+                    return
+                case .badRequest:
+                    finishTimer()
+                    self.sendResponse(
+                        connection, status: 400, contentType: "text/plain; charset=utf-8",
+                        body: Data("Bad Request".utf8))
+                    return
+                case .incomplete:
+                    if isComplete || error != nil {
+                        finishTimer()
+                        connection.cancel()
                         return
                     }
+                    receiveNext()
                 }
-                if isComplete || error != nil {
-                    connection.cancel()
-                    return
-                }
-                receiveNext()
             }
         }
         receiveNext()
     }
 
-    private static func parseRequest(buffer: Data, headerEnd: Int, bodyLength: Int, remoteIP: String) -> HTTPRequest? {
-        let headerData = buffer[..<(headerEnd - 4)]
-        let headerText = String(decoding: headerData, as: UTF8.self)
-        let lines = headerText.components(separatedBy: "\r\n")
-        guard let first = lines.first else { return nil }
-        let parts = first.split(separator: " ", maxSplits: 2)
-        guard parts.count >= 2 else { return nil }
-        let method = String(parts[0]).uppercased()
-        let rawTarget = String(parts[1])
-        let comps = URLComponents(string: "http://localhost" + rawTarget)
-        let path = comps?.path ?? rawTarget
-        var query: [String: String] = [:]
-        for item in comps?.queryItems ?? [] {
-            query[item.name] = item.value ?? ""
-        }
-        var headers: [String: String] = [:]
-        for line in lines.dropFirst() {
-            if let colon = line.firstIndex(of: ":") {
-                let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                headers[k] = v
-            }
-        }
-        let bodyEnd = min(buffer.count, headerEnd + max(0, bodyLength))
-        let body = bodyLength > 0 ? Data(buffer[headerEnd..<bodyEnd]) : Data()
-        return HTTPRequest(method: method, path: path, query: query, headers: headers, body: body, remoteIP: remoteIP)
-    }
-
-    private func isAuthorized(_ req: HTTPRequest) -> Bool {
+    private func isAuthorized(_ req: LanSyncHTTPRequest) -> Bool {
         let expected = settings.value.lanSyncToken
-        guard !expected.isEmpty else { return false }
         let provided = req.headers["x-sync-token"] ?? req.query["token"] ?? ""
-        let a = Array(expected.utf8)
-        let b = Array(provided.utf8)
-        guard a.count == b.count else { return false }
-        var diff: UInt8 = 0
-        for i in 0..<a.count { diff |= a[i] ^ b[i] }
-        return diff == 0
+        return LanSyncHTTPParser.constantTimeEqual(expected, provided)
     }
 
-    private func route(_ req: HTTPRequest, on connection: NWConnection) {
+    private func route(_ req: LanSyncHTTPRequest, on connection: NWConnection) {
         if req.method == "OPTIONS" {
             sendResponse(connection, status: 204, contentType: "text/plain", body: Data())
             return
         }
         if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
-            let html = Self.mobileHTML(hostName: Host.current().localizedName ?? "Mac")
+            let html = LanSyncHTTPParser.mobileHTML(hostName: Host.current().localizedName ?? "Mac")
             sendResponse(connection, status: 200, contentType: "text/html; charset=utf-8", body: Data(html.utf8))
             return
         }
         if req.method == "GET" && req.path == "/manifest.json" {
-            let tokenQuery = req.query["token"].map { "?token=\($0)" } ?? ""
-            let manifest = """
-            {"name":"超级剪贴板","short_name":"剪贴板","start_url":"/\(tokenQuery)","display":"standalone","background_color":"#f5f6f8","theme_color":"#1677ff","icons":[{"src":"/icon.png","sizes":"192x192","type":"image/png"}]}
-            """
-            sendResponse(connection, status: 200, contentType: "application/manifest+json; charset=utf-8", body: Data(manifest.utf8))
+            let body = LanSyncHTTPParser.buildManifestJSON(token: req.query["token"])
+            sendResponse(connection, status: 200, contentType: "application/manifest+json; charset=utf-8", body: body)
             return
         }
         if req.method == "GET" && req.path == "/icon.png" {
@@ -613,8 +622,9 @@ final class LanSyncManager: ObservableObject {
             ])
             return
         }
-        let allowPhoneToMac = peer.phoneToMac
-        let allowMacToPhone = peer.macToPhone
+        let perms = effectivePermissions(for: peer)
+        let allowPhoneToMac = perms.phoneToMac
+        let allowMacToPhone = perms.macToPhone
 
         if req.method == "GET" && (req.path == "/api/config" || req.path == "/api/ping") {
             let currentIP = Self.detectLanIPv4() ?? lanIP
@@ -638,7 +648,11 @@ final class LanSyncManager: ObservableObject {
             || req.path.hasPrefix("/api/file/"))
         {
             guard allowMacToPhone else {
-                sendJSON(connection, status: 403, object: ["ok": false, "error": "电脑端已暂停向「\(peer.name)」同步"])
+                peersLock.lock()
+                let globalAllowed = globalMacToPhone
+                peersLock.unlock()
+                let msg = globalAllowed ? "电脑端已暂停向「\(peer.name)」同步" : "电脑端已全局暂停「电脑 → 手机」同步"
+                sendJSON(connection, status: 403, object: ["ok": false, "error": msg])
                 return
             }
             if req.path == "/api/latest" {
@@ -668,7 +682,11 @@ final class LanSyncManager: ObservableObject {
             || req.path == "/api/push/image" || req.path == "/api/push/file")
         {
             guard allowPhoneToMac else {
-                sendJSON(connection, status: 403, object: ["ok": false, "error": "电脑端已暂停接收「\(peer.name)」同步"])
+                peersLock.lock()
+                let globalAllowed = globalPhoneToMac
+                peersLock.unlock()
+                let msg = globalAllowed ? "电脑端已暂停接收「\(peer.name)」同步" : "电脑端已全局暂停「手机 → 电脑」同步"
+                sendJSON(connection, status: 403, object: ["ok": false, "error": msg])
                 return
             }
             if req.path == "/api/push" {
@@ -718,7 +736,7 @@ final class LanSyncManager: ObservableObject {
         }
     }
 
-    private func handleListItems(_ req: HTTPRequest, on connection: NWConnection) {
+    private func handleListItems(_ req: LanSyncHTTPRequest, on connection: NWConnection) {
         let filterKind = req.query["kind"] ?? "all"
         let category: Category
         switch filterKind {
@@ -813,7 +831,8 @@ final class LanSyncManager: ObservableObject {
                 return
             }
             let data = try Data(contentsOf: url)
-            let filename = p.kind == .image ? "clipboard-\(id).png" : url.lastPathComponent
+            let imgExt = url.pathExtension.isEmpty ? "png" : url.pathExtension.lowercased()
+            let filename = p.kind == .image ? "clipboard-\(id).\(imgExt)" : url.lastPathComponent
             let encoded = filename.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "file"
             sendResponse(
                 connection,
@@ -852,7 +871,7 @@ final class LanSyncManager: ObservableObject {
         )
     }
 
-    private func senderLabel(_ req: HTTPRequest) -> String {
+    private func senderLabel(_ req: LanSyncHTTPRequest) -> String {
         let rawId = (req.headers["x-device-id"] ?? req.query["did"] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if !rawId.isEmpty {
@@ -883,10 +902,10 @@ final class LanSyncManager: ObservableObject {
         return false
     }
 
-    private func handleSmartPush(_ req: HTTPRequest, on connection: NWConnection) {
+    private func handleSmartPush(_ req: LanSyncHTTPRequest, on connection: NWConnection) {
         let ct = (req.headers["content-type"] ?? "").lowercased()
         if ct.contains("multipart/form-data"),
-            let part = Self.extractMultipartPart(body: req.body, contentType: req.headers["content-type"] ?? "")
+            let part = LanSyncHTTPParser.extractMultipartPart(body: req.body, contentType: req.headers["content-type"] ?? "")
         {
             var mergedHeaders = req.headers
             if let partCT = part.contentType, !partCT.isEmpty {
@@ -895,14 +914,14 @@ final class LanSyncManager: ObservableObject {
             if let fn = part.fileName, !fn.isEmpty {
                 mergedHeaders["x-file-name"] = fn.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fn
             }
-            let synthetic = HTTPRequest(
+            let synthetic = LanSyncHTTPRequest(
                 method: req.method, path: req.path, query: req.query,
                 headers: mergedHeaders, body: part.data, remoteIP: req.remoteIP
             )
             handleSmartPush(synthetic, on: connection)
             return
         }
-        if ct.hasPrefix("image/") || Self.looksLikeImageData(req.body) {
+        if ct.hasPrefix("image/") || LanSyncHTTPParser.looksLikeImageData(req.body) {
             handlePushImage(req, on: connection)
             return
         }
@@ -910,13 +929,13 @@ final class LanSyncManager: ObservableObject {
             let obj = try? JSONSerialization.jsonObject(with: req.body) as? [String: Any]
         {
             if let imgB64 = (obj["image"] as? String) ?? (obj["imageBase64"] as? String),
-                let decoded = Self.decodeBase64Image(imgB64)
+                let decoded = LanSyncHTTPParser.decodeBase64Image(imgB64)
             {
                 var headers = req.headers
                 if let fn = obj["filename"] as? String, !fn.isEmpty {
                     headers["x-file-name"] = fn.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fn
                 }
-                let synthetic = HTTPRequest(
+                let synthetic = LanSyncHTTPRequest(
                     method: req.method, path: req.path, query: req.query,
                     headers: headers, body: decoded, remoteIP: req.remoteIP
                 )
@@ -924,7 +943,7 @@ final class LanSyncManager: ObservableObject {
                 return
             }
             if let text = (obj["text"] as? String) ?? (obj["content"] as? String) {
-                let synthetic = HTTPRequest(
+                let synthetic = LanSyncHTTPRequest(
                     method: req.method, path: req.path, query: req.query,
                     headers: req.headers, body: Data(text.utf8), remoteIP: req.remoteIP
                 )
@@ -939,90 +958,7 @@ final class LanSyncManager: ObservableObject {
         handlePushText(req, on: connection)
     }
 
-    private struct MultipartPart {
-        let data: Data
-        let fileName: String?
-        let contentType: String?
-    }
-
-    private static func extractMultipartPart(body: Data, contentType: String) -> MultipartPart? {
-        guard let bRange = contentType.range(of: "boundary=", options: .caseInsensitive) else { return nil }
-        var boundary = String(contentType[bRange.upperBound...])
-        if let semi = boundary.firstIndex(of: ";") { boundary = String(boundary[..<semi]) }
-        boundary = boundary.trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
-        guard !boundary.isEmpty else { return nil }
-        let delim = Data("--\(boundary)".utf8)
-        let headerSep = Data("\r\n\r\n".utf8)
-        var cursor = body.startIndex
-        var textFallback: MultipartPart?
-        while let start = body.range(of: delim, in: cursor..<body.endIndex) {
-            var partStart = start.upperBound
-            if partStart + 2 <= body.endIndex && body[partStart] == 0x2D && body[partStart + 1] == 0x2D {
-                break
-            }
-            if partStart + 2 <= body.endIndex && body[partStart] == 0x0D && body[partStart + 1] == 0x0A {
-                partStart += 2
-            }
-            let nextRange = body.range(of: delim, in: partStart..<body.endIndex)
-            let partEndRaw = nextRange?.lowerBound ?? body.endIndex
-            cursor = nextRange?.lowerBound ?? body.endIndex
-            guard let sep = body.range(of: headerSep, in: partStart..<partEndRaw) else { continue }
-            var dataEnd = partEndRaw
-            if dataEnd >= sep.upperBound + 2 && body[dataEnd - 2] == 0x0D && body[dataEnd - 1] == 0x0A {
-                dataEnd -= 2
-            }
-            let partData = Data(body[sep.upperBound..<dataEnd])
-            guard !partData.isEmpty else { continue }
-            let headerText = String(decoding: body[partStart..<sep.lowerBound], as: UTF8.self)
-            var fileName: String?
-            var partCT: String?
-            for line in headerText.components(separatedBy: "\r\n") {
-                let lower = line.lowercased()
-                if lower.hasPrefix("content-type:") {
-                    partCT = line.dropFirst("content-type:".count).trimmingCharacters(in: .whitespaces)
-                } else if lower.hasPrefix("content-disposition:"), let fnRange = line.range(of: "filename=\"") {
-                    let tail = line[fnRange.upperBound...]
-                    if let endQuote = tail.firstIndex(of: "\"") {
-                        fileName = String(tail[..<endQuote])
-                    }
-                }
-            }
-            let candidate = MultipartPart(data: partData, fileName: fileName, contentType: partCT)
-            if fileName != nil || (partCT?.lowercased().hasPrefix("image/") ?? false) || looksLikeImageData(partData) {
-                return candidate
-            }
-            if textFallback == nil { textFallback = candidate }
-        }
-        return textFallback
-    }
-
-    private static func decodeBase64Image(_ raw: String) -> Data? {
-        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let comma = s.firstIndex(of: ","), s.hasPrefix("data:") {
-            s = String(s[s.index(after: comma)...])
-        }
-        let cleaned = s.replacingOccurrences(of: "\n", with: "").replacingOccurrences(of: "\r", with: "")
-        return Data(base64Encoded: cleaned, options: .ignoreUnknownCharacters)
-    }
-
-    private static func looksLikeImageData(_ data: Data) -> Bool {
-        guard data.count >= 12 else { return false }
-        let b = [UInt8](data.prefix(12))
-        // PNG
-        if b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47 { return true }
-        // JPEG
-        if b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF { return true }
-        // GIF
-        if b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x38 { return true }
-        // WEBP (RIFF....WEBP)
-        if b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46
-            && b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50 { return true }
-        // HEIC/HEIF (....ftyp)
-        if b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70 { return true }
-        return false
-    }
-
-    private func itemSourceLabel(_ req: HTTPRequest) -> String {
+    private func itemSourceLabel(_ req: LanSyncHTTPRequest) -> String {
         let device = senderLabel(req)
         if let raw = req.headers["x-sync-source"]?.removingPercentEncoding {
             let tag = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1033,7 +969,7 @@ final class LanSyncManager: ObservableObject {
         return device
     }
 
-    private func handlePushText(_ req: HTTPRequest, on connection: NWConnection) {
+    private func handlePushText(_ req: LanSyncHTTPRequest, on connection: NWConnection) {
         let text = String(decoding: req.body, as: UTF8.self)
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             sendJSON(connection, status: 400, object: ["ok": false, "error": "内容为空"])
@@ -1058,11 +994,10 @@ final class LanSyncManager: ObservableObject {
         sendJSON(connection, status: 200, object: ["ok": true, "kind": "text"])
     }
 
-    private func handlePushImage(_ req: HTTPRequest, on connection: NWConnection) {
-        guard !req.body.isEmpty, let img = NSImage(data: req.body),
-            let tiff = img.tiffRepresentation,
-            let rep = NSBitmapImageRep(data: tiff),
-            let png = rep.representation(using: .png, properties: [:])
+    private func handlePushImage(_ req: LanSyncHTTPRequest, on connection: NWConnection) {
+        guard !req.body.isEmpty,
+            let src = CGImageSourceCreateWithData(req.body as CFData, nil),
+            let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
         else {
             sendJSON(connection, status: 400, object: ["ok": false, "error": "图片数据无效"])
             return
@@ -1071,22 +1006,74 @@ final class LanSyncManager: ObservableObject {
             sendJSON(connection, status: 200, object: ["ok": true, "kind": "image", "duplicate": true])
             return
         }
+
+        let prefs = settings.value
+        let prepared = autoreleasepool {
+            DatabaseManager.prepareImageForStorage(
+                rawData: req.body,
+                compress: prefs.compressImages,
+                quality: prefs.imageCompressionQuality
+            )
+        }
+        let width = props[kCGImagePropertyPixelWidth] as? Int ?? 0
+        let height = props[kCGImagePropertyPixelHeight] as? Int ?? 0
+        let hashSource = prepared.ext == "png" ? prepared.data : req.body
+        let hash = ClipPayload.hex(SHA256.hash(data: hashSource))
         let rawName = req.headers["x-file-name"]?.removingPercentEncoding ?? "手机图片"
         let sender = itemSourceLabel(req)
+        let payload = ClipPayload(
+            hash: hash,
+            kind: .image,
+            body: "",
+            app: sender,
+            bundle: DatabaseManager.remoteBundleID,
+            bytes: prepared.data.count,
+            width: width,
+            height: height
+        )
+
+        let fresh: Bool
+        do {
+            fresh = try db.capture(
+                payload,
+                png: prepared.data,
+                recognizeText: prefs.ocr,
+                compressImages: prefs.compressImages,
+                compressionQuality: prefs.imageCompressionQuality
+            )
+        } catch {
+            sendJSON(connection, status: 500, object: ["ok": false, "error": error.localizedDescription])
+            return
+        }
+
+        // Prepare pasteboard representation without allocating an uncompressed NSImage TIFF buffer
+        let pastePNG: Data? = autoreleasepool {
+            if prepared.ext == "png" { return prepared.data }
+            guard let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+            return try? QRCodeHelper.png(cg)
+        }
+
         DispatchQueue.main.async {
             let item = NSPasteboardItem()
-            item.setData(png, forType: .png)
+            if prepared.ext == "jpg" {
+                item.setData(prepared.data, forType: NSPasteboard.PasteboardType("public.jpeg"))
+            }
+            if let pastePNG {
+                item.setData(pastePNG, forType: .png)
+            }
             item.setString(sender, forType: ClipboardMonitor.remoteSourceType)
-            let pb = NSPasteboard.general
-            pb.clearContents()
-            pb.writeObjects([item])
+            _ = PasteEngine.write([item])
+            AppDelegate.shared.changed()
+            if fresh {
+                AppDelegate.shared.enqueueImageRecognition(hash: hash, withOCR: prefs.ocr)
+            }
             HUD.shared.show("📱 已从「\(sender)」同步图片")
             self.recordEvent("同步图片「\(rawName)」· \(sender)")
         }
         sendJSON(connection, status: 200, object: ["ok": true, "kind": "image"])
     }
 
-    private func handlePushFile(_ req: HTTPRequest, on connection: NWConnection) {
+    private func handlePushFile(_ req: LanSyncHTTPRequest, on connection: NWConnection) {
         guard !req.body.isEmpty else {
             sendJSON(connection, status: 400, object: ["ok": false, "error": "文件为空"])
             return
@@ -1096,7 +1083,7 @@ final class LanSyncManager: ObservableObject {
             return
         }
         let rawName = req.headers["x-file-name"]?.removingPercentEncoding ?? "phone-file.bin"
-        let safeName = Self.sanitizeFileName(rawName)
+        let safeName = LanSyncHTTPParser.sanitizeFileName(rawName)
         let sender = itemSourceLabel(req)
         do {
             let dir = FileManager.default.homeDirectoryForCurrentUser
@@ -1178,14 +1165,6 @@ final class LanSyncManager: ObservableObject {
         return "手机"
     }
 
-    private static func sanitizeFileName(_ name: String) -> String {
-        let base = URL(fileURLWithPath: name).lastPathComponent
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: ":", with: "_")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return base.isEmpty ? "file-\(Int(Date().timeIntervalSince1970))" : base
-    }
-
     private static func uniqueURL(in dir: URL, fileName: String) -> URL {
         var candidate = dir.appendingPathComponent(fileName)
         if !FileManager.default.fileExists(atPath: candidate.path) { return candidate }
@@ -1237,156 +1216,5 @@ final class LanSyncManager: ObservableObject {
             let png = rep.representation(using: .png, properties: [:])
         else { return Data() }
         return png
-    }
-
-    // MARK: - Minimal Cross-Device Clipboard Mobile Page (Android & iOS Universal)
-
-    private static func mobileHTML(hostName: String) -> String {
-        let escapedHost = hostName
-            .replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "<", with: "&lt;")
-            .replacingOccurrences(of: ">", with: "&gt;")
-        return """
-        <!doctype html>
-        <html lang="zh-CN">
-        <head>
-        <meta charset="utf-8">
-        <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
-        <meta name="theme-color" content="#1677ff">
-        <link rel="icon" href="/icon.png">
-        <link rel="apple-touch-icon" href="/icon.png">
-        <title>超级剪贴板</title>
-        <style>
-        :root{--bg:#f4f6f9;--card:#fff;--text:#14171f;--sub:#647084;--line:#e6e9ef;--brand:#1677ff;--brand-bg:#edf4ff;--ok:#16a34a;--err:#dc2626}
-        @media(prefers-color-scheme:dark){:root{--bg:#0f1218;--card:#181c24;--text:#f1f5f9;--sub:#94a3b8;--line:#272d3a;--brand:#4c9aff;--brand-bg:#1b283f}}
-        *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-        body{margin:0;min-height:100vh;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Noto Sans SC",sans-serif;display:flex;align-items:center;justify-content:center;padding:20px}
-        .card{width:100%;max-width:380px;background:var(--card);border:1px solid var(--line);border-radius:20px;padding:24px 20px;text-align:center}
-        .icon{width:56px;height:56px;border-radius:14px;display:block;margin:0 auto 12px}
-        h1{margin:0;font-size:19px;font-weight:700}
-        .status{margin:8px 0 20px;font-size:13px;color:var(--sub);display:inline-flex;align-items:center;gap:6px}
-        .dot{width:8px;height:8px;border-radius:50%;background:#9ca3af}
-        .dot.ok{background:var(--ok);box-shadow:0 0 0 3px rgba(22,163,74,.18)}
-        .dot.err{background:var(--err)}
-        .stack{display:flex;flex-direction:column;gap:10px}
-        .btn{width:100%;border:0;border-radius:12px;padding:13px 16px;font-size:15px;font-weight:600;cursor:pointer;display:flex;align-items:center;justify-content:center;text-decoration:none}
-        .btn:active{opacity:.8}
-        .btn-primary{background:var(--brand);color:#fff}
-        .btn-soft{background:var(--brand-bg);color:var(--brand)}
-        .steps{margin-top:14px;text-align:left;font-size:12.5px;color:var(--sub);line-height:1.6;background:var(--bg);border-radius:12px;padding:12px}
-        .toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);background:#111827;color:#fff;padding:10px 16px;border-radius:999px;font-size:13px;opacity:0;pointer-events:none;transition:opacity .2s}
-        .toast.show{opacity:1}
-        .hidden{display:none}
-        </style>
-        </head>
-        <body>
-        <div class="card">
-          <img class="icon" src="/icon.png" alt="">
-          <h1>超级剪贴板</h1>
-          <div class="status"><span class="dot" id="dot"></span><span id="status-text">连接 \(escapedHost)…</span></div>
-
-          <div class="hidden" id="auth-box" style="font-size:13px;color:var(--err)">配对密钥无效，请在电脑端重新扫码</div>
-
-          <div class="stack hidden" id="android-box">
-            <button class="btn btn-primary" onclick="pairAndroidApp()">一键绑定这台电脑</button>
-            <a class="btn btn-soft hidden" id="apk-dl-btn" href="/android-helper.apk" download>下载安卓助手 APK</a>
-          </div>
-
-          <div class="stack hidden" id="ios-box">
-            <button class="btn btn-primary" onclick="copyPushEndpoint()">复制推送地址（iPhone 快捷指令）</button>
-            <div class="steps">
-              1. 打开「快捷指令」新建指令，勾选「在共享表单中显示」。<br>
-              2. 添加「获取 URL 内容」，地址粘贴上方链接，方法选 POST，请求体选「文件」并设为「快捷指令输入」。<br>
-              3. 截屏点分享选该指令，或绑到「轻点背面」即可秒传电脑。
-            </div>
-          </div>
-        </div>
-
-        <div class="toast" id="toast"></div>
-
-        <script>
-        const urlParams = new URLSearchParams(location.search);
-        const token = urlParams.get('token') || '';
-        const ua = navigator.userAgent || '';
-        const isIOS = /iPhone|iPad|iPod/i.test(ua);
-        let cfg = { deviceId: '', host: '\(escapedHost)', ip: location.hostname, port: location.port || '21980', hasAndroidApk: false };
-
-        function toast(msg) {
-          const el = document.getElementById('toast');
-          el.textContent = msg;
-          el.classList.add('show');
-          clearTimeout(el._t);
-          el._t = setTimeout(() => el.classList.remove('show'), 2000);
-        }
-
-        function setOnline(ok, text) {
-          document.getElementById('dot').className = 'dot ' + (ok ? 'ok' : 'err');
-          document.getElementById('status-text').textContent = text;
-        }
-
-        function pairAndroidApp() {
-          if (!token) { toast('请重新扫码'); return; }
-          const url = 'superclip://pair?id=' + encodeURIComponent(cfg.deviceId || (cfg.ip + ':' + cfg.port))
-            + '&name=' + encodeURIComponent(cfg.host || 'Mac')
-            + '&host=' + encodeURIComponent(cfg.ip || location.hostname)
-            + '&port=' + encodeURIComponent(cfg.port || '21980')
-            + '&token=' + encodeURIComponent(token);
-          location.href = url;
-        }
-
-        function copyPushEndpoint() {
-          const text = 'http://' + (cfg.ip || location.hostname) + ':' + (cfg.port || '21980') + '/api/push?token=' + encodeURIComponent(token);
-          if (navigator.clipboard && window.isSecureContext) {
-            navigator.clipboard.writeText(text).then(() => toast('✅ 已复制推送地址')).catch(() => fallbackCopy(text));
-          } else {
-            fallbackCopy(text);
-          }
-        }
-
-        function fallbackCopy(text) {
-          const ta = document.createElement('textarea');
-          ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
-          document.body.appendChild(ta); ta.focus(); ta.select();
-          let ok = false; try { ok = document.execCommand('copy'); } catch {}
-          document.body.removeChild(ta);
-          toast(ok ? '✅ 已复制推送地址' : '复制失败，请重试');
-        }
-
-        async function init() {
-          if (!token) {
-            document.getElementById('auth-box').classList.remove('hidden');
-            setOnline(false, '未配对');
-            return;
-          }
-          try {
-            const r = await fetch('/api/config', { headers: { 'X-Sync-Token': token, 'X-Peer-Silent': '1' } });
-            if (r.status === 401) {
-              document.getElementById('auth-box').classList.remove('hidden');
-              setOnline(false, '密钥失效');
-              return;
-            }
-            const j = await r.json();
-            if (!r.ok || !j.ok) throw new Error();
-            cfg.deviceId = j.deviceId || '';
-            cfg.host = j.host || cfg.host;
-            cfg.ip = j.ip || location.hostname;
-            cfg.port = String(j.port || location.port || '21980');
-            cfg.hasAndroidApk = !!j.hasAndroidApk;
-            setOnline(true, '已连接 · ' + cfg.host);
-            if (isIOS) {
-              document.getElementById('ios-box').classList.remove('hidden');
-            } else {
-              document.getElementById('android-box').classList.remove('hidden');
-              document.getElementById('apk-dl-btn').classList.toggle('hidden', !cfg.hasAndroidApk);
-            }
-          } catch {
-            setOnline(false, '连接断开');
-          }
-        }
-        init();
-        </script>
-        </body>
-        </html>
-        """
     }
 }

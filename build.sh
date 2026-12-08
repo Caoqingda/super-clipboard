@@ -47,10 +47,24 @@ iconutil -c icns "$icons" -o "$bundle/Contents/Resources/AppIcon.icns"
 if [[ -f "$project/releases/超级剪贴板助手.apk" ]]; then
   cp "$project/releases/超级剪贴板助手.apk" "$bundle/Contents/Resources/SuperClipboardHelper.apk"
 fi
-swiftc -O -swift-version 5 -warnings-as-errors -target arm64-apple-macosx14.0 \
-  -framework AppKit -framework SwiftUI -framework Carbon -framework Vision -framework CoreImage \
-  -framework AVKit -framework AVFoundation -framework PDFKit -framework Quartz -framework Network \
-  -framework NaturalLanguage -framework Charts -framework ServiceManagement -lsqlite3 "$project"/Sources/*.swift -o "$bundle/Contents/MacOS/SuperClipboard"
+ARCH="${ARCH:-$(uname -m)}"
+FRAMEWORKS=(-framework AppKit -framework SwiftUI -framework Carbon -framework Vision -framework CoreImage
+  -framework AVKit -framework AVFoundation -framework PDFKit -framework Quartz -framework Network
+  -framework NaturalLanguage -framework Charts -framework ServiceManagement -lsqlite3)
+compile_arch() {
+  local arch="$1"
+  local out="$2"
+  swiftc -O -swift-version 5 -warnings-as-errors -target "${arch}-apple-macosx14.0" \
+    "${FRAMEWORKS[@]}" "$project"/Sources/*.swift -o "$out"
+}
+if [[ "$ARCH" == "universal" ]]; then
+  compile_arch arm64 "$stage/SuperClipboard-arm64"
+  compile_arch x86_64 "$stage/SuperClipboard-x86_64"
+  lipo -create -output "$bundle/Contents/MacOS/SuperClipboard" \
+    "$stage/SuperClipboard-arm64" "$stage/SuperClipboard-x86_64"
+else
+  compile_arch "$ARCH" "$bundle/Contents/MacOS/SuperClipboard"
+fi
 cat > "$bundle/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -91,6 +105,10 @@ else
   codesign --force --sign - "$bundle"
 fi
 codesign --verify --strict "$bundle"
+if [[ "${SKIP_INSTALL:-0}" == "1" ]]; then
+  echo "Build & codesign succeeded ($ARCH, SKIP_INSTALL=1)"
+  exit 0
+fi
 if [[ -e "$install" ]]; then
   [[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$install/Contents/Info.plist")" == com.qingda.superclipboard ]] || { echo "Installation path belongs to another app" >&2; exit 1; }
   while read -r pid; do

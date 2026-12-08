@@ -58,6 +58,11 @@ final class ClipboardMonitor {
         timer?.invalidate()
         timer = nil
     }
+    func enqueueRecognition(hash: String, withOCR: Bool) {
+        recognition.async { [weak self] in
+            self?.runAnalysis(hash: hash, withOCR: withOCR)
+        }
+    }
     private func tick() {
         let pb = NSPasteboard.general
         let version = pb.changeCount

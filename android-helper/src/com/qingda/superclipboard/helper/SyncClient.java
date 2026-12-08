@@ -212,17 +212,10 @@ public final class SyncClient {
         for (MacStore.MacPeer peer : enabled) {
             POOL.execute(() -> {
                 try {
-                    ProbeResult pr = probe(ctx, peer);
-                    if (!pr.online) return;
-                    if (!pr.phoneToMac) {
-                        if (firstErr[0].isEmpty()) firstErr[0] = peer.name + " 已暂停接收此手机";
-                        return;
-                    }
                     String err = postOnce(peer, data, contentType, fileName, deviceId, deviceName, sourceTag);
                     if (err == null) {
-                        String displayName = (pr.hostName != null && !pr.hostName.isEmpty()) ? pr.hostName : peer.name;
-                        okNames.add(displayName);
-                    } else if (firstErr[0].isEmpty()) {
+                        okNames.add(peer.name);
+                    } else if (!err.isEmpty() && firstErr[0].isEmpty()) {
                         firstErr[0] = err;
                     }
                 } finally {
@@ -272,6 +265,17 @@ public final class SyncClient {
             }
             int code = conn.getResponseCode();
             if (code == 200) return null;
+            InputStream errStream = conn.getErrorStream();
+            if (errStream != null) {
+                try {
+                    String errBody = readAll(errStream);
+                    JSONObject obj = new JSONObject(errBody);
+                    String msg = obj.optString("error", "");
+                    if (!msg.isEmpty()) return msg;
+                } catch (Exception ignored) {
+                }
+            }
+            if (code == 401 || code == 403) return peer.name + " 已断开或暂停接收";
             return "HTTP " + code;
         } catch (Exception e) {
             return e.getMessage() != null ? e.getMessage() : "网络异常";

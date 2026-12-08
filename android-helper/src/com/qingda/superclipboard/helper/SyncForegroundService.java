@@ -57,8 +57,6 @@ public final class SyncForegroundService extends Service {
     private Handler mainHandler;
     private ExecutorService netPool;
     private ContentObserver mediaObserver;
-    private ClipboardManager clipboardManager;
-    private ClipboardManager.OnPrimaryClipChangedListener clipListener;
     private MacDiscovery discovery;
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback wifiCallback;
@@ -144,7 +142,6 @@ public final class SyncForegroundService extends Service {
         destroyed = true;
         workerHandler.removeCallbacksAndMessages(null);
         unregisterWifiCallback();
-        unregisterClipboardListener();
         try {
             if (mediaObserver != null) {
                 getContentResolver().unregisterContentObserver(mediaObserver);
@@ -160,44 +157,6 @@ public final class SyncForegroundService extends Service {
     @Override
     public IBinder onBind(Intent intent) {
         return null;
-    }
-
-    private void registerClipboardListener() {
-        try {
-            clipboardManager = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-            if (clipboardManager == null) return;
-            clipListener = () -> {
-                if (destroyed || !SyncClient.isOnWifi(this)) return;
-                try {
-                    if (!clipboardManager.hasPrimaryClip()) return;
-                    ClipData cd = clipboardManager.getPrimaryClip();
-                    if (cd == null || cd.getItemCount() == 0) return;
-                    Uri uri = cd.getItemAt(0).getUri();
-                    if (uri == null) return;
-                    String mime = getContentResolver().getType(uri);
-                    if (mime == null || !mime.startsWith("image/")) return;
-                    final String finalMime = mime;
-                    netPool.execute(() -> {
-                        byte[] data = readUriBytes(uri);
-                        if (data != null && data.length > 128) {
-                            uploadWithSingleRetry(data, finalMime, "clipboard.png", "剪贴板", false);
-                        }
-                    });
-                } catch (Exception ignored) {
-                }
-            };
-            clipboardManager.addPrimaryClipChangedListener(clipListener);
-        } catch (Exception ignored) {
-        }
-    }
-
-    private void unregisterClipboardListener() {
-        try {
-            if (clipboardManager != null && clipListener != null) {
-                clipboardManager.removePrimaryClipChangedListener(clipListener);
-            }
-        } catch (Exception ignored) {
-        }
     }
 
     private void registerWifiCallback() {

@@ -44,7 +44,8 @@ open /Applications/超级剪贴板.app
 ```bash
 git clone https://github.com/Caoqingda/super-clipboard.git
 cd super-clipboard
-bash build.sh
+bash test.sh                       # 运行核心单元与端到端测试（零依赖）
+bash build.sh                      # 编译并安装到 /Applications（支持 ARCH=arm64|x86_64|universal 与 SKIP_INSTALL=1）
 open /Applications/超级剪贴板.app
 ```
 
@@ -173,14 +174,16 @@ flowchart TB
 
 ```text
 SuperClipboard/
-├── build.sh                        # 一键编译、生成 AppIcon.icns、签名并安装到 /Applications
+├── build.sh                        # 一键编译（支持 arm64/x86_64/universal）、生成 AppIcon.icns、签名并安装到 /Applications
+├── test.sh                         # 零依赖核心单元与局域网同步端到端测试脚本
 ├── package-dmg.sh                  # 打包通用可分发的 releases/*.dmg 安装镜像
 ├── Sources/
 │   ├── AppDelegate.swift           # 应用生命周期、菜单栏图标、单实例锁、OCR/QR Worker 入口
 │   ├── Models.swift                # 数据模型、偏好设置、来源/分类筛选与查询语法解析
 │   ├── DatabaseManager.swift       # SQLite WAL + FTS5、智能压缩、10GB 滚动清理与远程清理
 │   ├── ClipboardMonitor.swift      # 剪贴板采集、SHA-256 去重、敏感过滤与识别调度
-│   ├── LanSyncServer.swift         # 局域网跨端同步服务、Bonjour 广播、多设备管理与扫码页
+│   ├── LanSyncHTTP.swift           # 局域网 HTTP 帧解析（含 chunked/multipart）、安全清单与扫码引导页
+│   ├── LanSyncServer.swift         # 局域网跨端同步服务、Bonjour 广播、多设备与全局方向门控
 │   ├── PasteEngine.swift           # 原格式/纯文本回贴、顺序批量粘贴与紧凑 HUD
 │   ├── HotKeyManager.swift         # Carbon 全局快捷键管理
 │   ├── QRCodeHelper.swift          # 二维码解析与高清生成
@@ -190,6 +193,8 @@ SuperClipboard/
 │   ├── MainClipboardView.swift     # 双栏主界面、来源筛选、备注标签、多选栏与跨端弹层
 │   ├── SettingsView.swift          # 三栏设置页、图标化排除名单与存储/远程缓存清理
 │   └── StatisticsView.swift        # 6 模块数据统计与 NaturalLanguage 词云
+├── Tests/
+│   └── SuperClipboardTests.swift   # 查询解析、数据库合并/压缩/备份恢复与局域网同步端到端测试
 ├── android-helper/                 # 57 KB 纯原生 Android 跨端助手源码与构建脚本
 └── releases/                       # 预编译 macOS DMG 安装包与 Android 助手 APK
 ```

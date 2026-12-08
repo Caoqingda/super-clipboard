@@ -1312,8 +1312,12 @@ private struct PreviewPane: View {
     }
     private func save() {
         do {
-            try model.db.edit(item.id, text: draft)
+            let targetID = try model.db.edit(item.id, text: draft)
             model.editing = false
+            if targetID != item.id {
+                model.selected = targetID
+                HUD.shared.show("已合并到已有相同内容")
+            }
             AppDelegate.shared.changed()
         } catch { HUD.shared.show(error.localizedDescription) }
     }
@@ -1555,6 +1559,35 @@ private struct LanSyncSheet: View {
                     Text("已连接手机（\(sync.peers.count)）")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.secondary)
+
+                    if !sync.phoneToMac || (!sync.macToPhone && sync.peers.contains(where: { $0.macToPhone })) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "pause.circle.fill")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.orange)
+                            let pausedLabels = [
+                                !sync.phoneToMac ? "手机→电脑" : nil,
+                                (!sync.macToPhone && sync.peers.contains(where: { $0.macToPhone })) ? "电脑→手机" : nil,
+                            ].compactMap { $0 }.joined(separator: "、")
+                            Text("菜单栏已全局暂停：\(pausedLabels)")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 4)
+                            Button("恢复") {
+                                if !sync.phoneToMac { sync.setPhoneToMac(true) }
+                                if !sync.macToPhone && sync.peers.contains(where: { $0.macToPhone }) {
+                                    sync.setMacToPhone(true)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.orange)
+                            .pointingHand()
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
 
                     if sync.peers.isEmpty {
                         Text("暂未连接手机，扫码后自动显示")
@@ -1827,7 +1860,11 @@ private struct EditSheet: View {
             TextEditor(text: $text).frame(height: 185)
             Button("保存") {
                 do {
-                    try model.db.edit(hash: item.hash, text: text)
+                    let targetID = try model.db.edit(hash: item.hash, text: text)
+                    if model.selected != targetID {
+                        model.selected = targetID
+                        HUD.shared.show("已合并到已有相同内容")
+                    }
                     AppDelegate.shared.changed()
                     onDone()
                 } catch { HUD.shared.show(error.localizedDescription) }

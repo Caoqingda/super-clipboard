@@ -178,12 +178,13 @@ final class DatabaseManager {
         let side = 64
         let w = min(side, max(1, cg.width))
         let h = min(side, max(1, cg.height))
-        var pixels = [UInt8](repeating: 255, count: w * h * 4)
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),
             let ctx = CGContext(
                 data: &pixels, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
                 space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return true }
+        ctx.setBlendMode(.copy)
         ctx.interpolationQuality = .low
         ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
         for i in stride(from: 3, to: pixels.count, by: 4) {
@@ -193,23 +194,45 @@ final class DatabaseManager {
     }
 
     static func prepareImageForStorage(rawPNG: Data, compress: Bool, quality: Double) -> (data: Data, ext: String) {
-        guard compress, rawPNG.count >= 200 * 1024 else { return (rawPNG, "png") }
-        guard let src = CGImageSourceCreateWithData(rawPNG as CFData, nil),
-            let cg = CGImageSourceCreateImageAtIndex(src, 0, nil),
-            !hasRealTransparency(cg)
-        else { return (rawPNG, "png") }
-        let out = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else {
-            return (rawPNG, "png")
+        prepareImageForStorage(rawData: rawPNG, compress: compress, quality: quality)
+    }
+
+    static func prepareImageForStorage(rawData: Data, compress: Bool, quality: Double) -> (data: Data, ext: String) {
+        guard let src = CGImageSourceCreateWithData(rawData as CFData, nil) else {
+            return (rawData, "png")
         }
-        let q = min(0.96, max(0.60, quality))
-        CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: q] as CFDictionary)
-        guard CGImageDestinationFinalize(dest) else { return (rawPNG, "png") }
-        let jpg = out as Data
-        if jpg.count < Int(Double(rawPNG.count) * 0.85) {
-            return (jpg, "jpg")
+        let sourceType = CGImageSourceGetType(src) as String?
+        if sourceType == UTType.jpeg.identifier {
+            return (rawData, "jpg")
         }
-        return (rawPNG, "png")
+        let isPNG = sourceType == UTType.png.identifier
+        if isPNG && (!compress || rawData.count < 200 * 1024) {
+            return (rawData, "png")
+        }
+        guard let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            return (rawData, isPNG ? "png" : "jpg")
+        }
+        let opaque = !hasRealTransparency(cg)
+        if compress && opaque {
+            let out = NSMutableData()
+            if let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) {
+                let q = min(0.96, max(0.60, quality))
+                CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: q] as CFDictionary)
+                if CGImageDestinationFinalize(dest) {
+                    let jpg = out as Data
+                    if !isPNG || jpg.count < Int(Double(rawData.count) * 0.85) {
+                        return (jpg, "jpg")
+                    }
+                }
+            }
+        }
+        if isPNG {
+            return (rawData, "png")
+        }
+        if let pngData = try? QRCodeHelper.png(cg) {
+            return (pngData, "png")
+        }
+        return (rawData, "png")
     }
     static func scaled(_ url: URL, limit: Int) -> CGImage? {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
@@ -413,11 +436,11 @@ final class DatabaseManager {
         let column = pin ? "pin" : "fav"
         try run("UPDATE items SET \(column)=1-\(column) WHERE id=?", [.num(id)])
     }
-    func edit(hash: String, text: String) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let id = try id(hash) else { throw ClipError("该记录已移除") }
-        try edit(id, text: text)
+    @discardableResult func edit(hash: String, text: String) throws -> Int64 {
+        try transaction {
+            guard let id = try id(hash) else { throw ClipError("该记录已移除") }
+            return try editInTransaction(id, text: text)
+        }
     }
     func updateNote(hash: String, note: String) throws {
         try transaction {
@@ -430,14 +453,48 @@ final class DatabaseManager {
         let updated = try query("UPDATE items SET note=? WHERE id=? RETURNING id", [.str(trimmed), .num(id)]) { $0.num(0) }
         guard !updated.isEmpty else { throw ClipError("该记录已移除") }
     }
-    func edit(_ id: Int64, text: String) throws {
+    @discardableResult func edit(_ id: Int64, text: String) throws -> Int64 {
+        try transaction {
+            try editInTransaction(id, text: text)
+        }
+    }
+    private func editInTransaction(_ id: Int64, text: String) throws -> Int64 {
+        let currentRows = try query(
+            "SELECT fav,pin,paste_count,note,time FROM items WHERE id=? AND kind='text'",
+            [.num(id)]
+        ) { ($0.num(0), $0.num(1), $0.num(2), $0.str(3), sqlite3_column_double($0.s, 4)) }
+        guard let current = currentRows.first else {
+            throw ClipError("该记录已移除")
+        }
         let p = ClipPayload.text(text, app: "", bundle: "")
+        let existingRows = try query("SELECT id,note FROM items WHERE hash=?", [.str(p.hash)]) { ($0.num(0), $0.str(1)) }
+        if let existing = existingRows.first, existing.0 != id {
+            let targetId = existing.0
+            try run(
+                """
+                UPDATE items
+                SET fav=max(fav,?), pin=max(pin,?), paste_count=paste_count+?, time=max(time,?)
+                WHERE id=?
+                """,
+                [.num(current.0), .num(current.1), .num(current.2), .real(current.4), .num(targetId)]
+            )
+            if existing.1.isEmpty && !current.3.isEmpty {
+                try run("UPDATE items SET note=? WHERE id=?", [.str(current.3), .num(targetId)])
+            }
+            try run(
+                "INSERT OR IGNORE INTO membership(item,board) SELECT ?,board FROM membership WHERE item=?",
+                [.num(targetId), .num(id)]
+            )
+            try run("DELETE FROM items WHERE id=?", [.num(id)])
+            return targetId
+        }
         try run(
             "UPDATE items SET hash=?,body=?,preview=?,bytes=?,rtf=NULL,html=NULL WHERE id=? AND kind='text'",
             [
                 .str(p.hash), .str(text), .str(String(text.prefix(130)).replacingOccurrences(of: "\n", with: " ")),
                 .num(Int64(p.bytes)), .num(id),
             ])
+        return id
     }
     func groups() throws -> [PinboardGroup] {
         try query("SELECT id,name FROM boards ORDER BY name COLLATE NOCASE") {
