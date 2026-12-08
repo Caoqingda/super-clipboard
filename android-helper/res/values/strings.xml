@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_desc">仅在点击「复制」「复制到剪贴板」或系统提示「已复制」时触发，用于将手机复制的文字与图片自动同步到同 Wi-Fi 的电脑剪贴板，不上传云端。</string>
+</resources>
