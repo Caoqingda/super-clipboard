@@ -706,6 +706,15 @@ private struct PinboardCard: View {
                     }.value
                     if !Task.isCancelled { fileThumbnail = thumb }
                 }
+            } else if model.active && item.kind == .text, let path = item.firstRichImagePath {
+                if let cached = FileRowVisualCache.shared.cachedThumbnail(path: path) {
+                    fileThumbnail = cached
+                } else {
+                    let thumb = await Task.detached(priority: .utility) {
+                        FileRowVisualCache.shared.thumbnailIfImage(path: path)
+                    }.value
+                    if !Task.isCancelled { fileThumbnail = thumb }
+                }
             } else {
                 thumbnail = nil
                 fileThumbnail = nil
@@ -779,6 +788,22 @@ private struct HistoryRow: View {
                 } else {
                     Image(systemName: "doc.fill").foregroundStyle(.secondary)
                 }
+            } else if item.kind == .text && item.richImageCount > 0 {
+                if let fileThumbnail {
+                    Image(nsImage: fileThumbnail)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: 22, height: 22)
+                        .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+                        }
+                } else {
+                    Image(systemName: "photo.on.rectangle")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color.accentColor)
+                }
             }
             if !item.note.isEmpty { NoteBadge(text: item.note) }
             if item.kind == .image {
@@ -804,6 +829,19 @@ private struct HistoryRow: View {
                     .underline(item.preview.webURL != nil).font(.system(size: 13))
             }
             Spacer(minLength: 1)
+            if item.kind == .text && item.richImageCount > 0 {
+                HStack(spacing: 3) {
+                    Image(systemName: "photo.on.rectangle")
+                        .font(.system(size: 9.5, weight: .semibold))
+                    Text("\(item.richImageCount)")
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                }
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 5.5)
+                .padding(.vertical, 2)
+                .background(Color.accentColor.opacity(0.11), in: Capsule())
+            }
             if item.favorite { Image(systemName: "star.fill").font(.system(size: 10)).foregroundStyle(.orange) }
             if item.pinned { Image(systemName: "pin.fill").font(.system(size: 10)).foregroundStyle(Color.accentColor) }
             if item.kind == .text && item.preview.webURL != nil && model.selected == item.id && !model.mini
@@ -870,6 +908,15 @@ private struct HistoryRow: View {
                 let image = await Task.detached(priority: .utility) { db.thumbnail(hash, originalDimension: dimension) }.value
                 if !Task.isCancelled { thumbnail = image }
             } else if model.active && item.kind == .file, let path = item.firstFilePath {
+                if let cached = FileRowVisualCache.shared.cachedThumbnail(path: path) {
+                    fileThumbnail = cached
+                } else {
+                    let thumb = await Task.detached(priority: .utility) {
+                        FileRowVisualCache.shared.thumbnailIfImage(path: path)
+                    }.value
+                    if !Task.isCancelled { fileThumbnail = thumb }
+                }
+            } else if model.active && item.kind == .text, let path = item.firstRichImagePath {
                 if let cached = FileRowVisualCache.shared.cachedThumbnail(path: path) {
                     fileThumbnail = cached
                 } else {
@@ -1045,6 +1092,7 @@ private struct PreviewPane: View {
     let item: ClipboardItem
     @State private var detail: ClipPayload?
     @State private var image: NSImage?
+    @State private var richImages: [(source: RichImageSource, preview: NSImage?)] = []
     @State private var activeFileIndex = 0
     @State private var draft = ""
     @State private var lineCopy = false
@@ -1083,6 +1131,92 @@ private struct PreviewPane: View {
                     case .text:
                         if model.editing {
                             TextEditor(text: $draft).font(.body).padding(10)
+                        } else if !richImages.isEmpty {
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    let trimmedBody = p.body.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if !trimmedBody.isEmpty {
+                                        Text(trimmedBody)
+                                            .font(.system(size: 13.5))
+                                            .textSelection(.enabled)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 10)
+                                            .background(
+                                                Color.primary.opacity(0.035),
+                                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            )
+                                    }
+                                    HStack(spacing: 6) {
+                                        Label("内嵌图片（\(richImages.count) 张）", systemImage: "photo.on.rectangle.angled")
+                                            .font(.system(size: 11.5, weight: .semibold))
+                                            .foregroundStyle(.secondary)
+                                        Spacer(minLength: 0)
+                                        Text("回车自动按顺序粘贴图文")
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    ForEach(Array(richImages.enumerated()), id: \.offset) { idx, entry in
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            if let img = entry.preview {
+                                                Image(nsImage: img)
+                                                    .resizable()
+                                                    .interpolation(.high)
+                                                    .scaledToFit()
+                                                    .frame(maxWidth: .infinity, maxHeight: 240, alignment: .center)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                                    .overlay {
+                                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                            .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
+                                                    }
+                                                    .onDrag {
+                                                        if let path = entry.source.localPath {
+                                                            return NSItemProvider(contentsOf: URL(fileURLWithPath: path))
+                                                                ?? NSItemProvider()
+                                                        }
+                                                        return NSItemProvider()
+                                                    }
+                                            }
+                                            HStack(spacing: 6) {
+                                                Text("图 \(idx + 1)")
+                                                    .font(.system(size: 10.5, weight: .medium))
+                                                    .foregroundStyle(.secondary)
+                                                if let img = entry.preview {
+                                                    Text("\(Int(img.size.width)) × \(Int(img.size.height))")
+                                                        .font(.system(size: 10))
+                                                        .foregroundStyle(.tertiary)
+                                                        .monospacedDigit()
+                                                }
+                                                Spacer(minLength: 0)
+                                                Button("复制此图") {
+                                                    PasteEngine.copyImage(from: entry.source)
+                                                }
+                                                .buttonStyle(PanelPill())
+                                                .controlSize(.mini)
+                                                .pointingHand()
+                                                Button("粘贴此图") {
+                                                    AppDelegate.shared.pasteRichSingleImage(
+                                                        entry.source, itemID: item.id, mini: model.mini)
+                                                }
+                                                .buttonStyle(PanelPill())
+                                                .controlSize(.mini)
+                                                .pointingHand()
+                                            }
+                                        }
+                                        .padding(8)
+                                        .background(
+                                            Color.primary.opacity(0.025),
+                                            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        )
+                                        .overlay {
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5)
+                                        }
+                                    }
+                                }
+                                .padding(14)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else {
                             SelectableText(text: p.body, copyParagraph: lineCopy).padding(14)
                         }
@@ -1183,7 +1317,7 @@ private struct PreviewPane: View {
             } else {
                 Spacer()
             }
-            if detail?.kind != .file {
+            if detail?.kind != .file && richImages.isEmpty {
                 Spacer(minLength: 0)
             }
             PanelHairline()
@@ -1213,6 +1347,18 @@ private struct PreviewPane: View {
                 Button("取消") { model.editing = false }
                 Button("保存") { save() }.buttonStyle(.borderedProminent).pointingHand()
             } else {
+                if !richImages.isEmpty {
+                    Button {
+                        AppDelegate.shared.paste(item, plain: false, mini: model.mini)
+                    } label: {
+                        Label("粘贴图文", systemImage: "doc.on.clipboard")
+                    }.help("依次粘贴文字和全部 \(richImages.count) 张图片")
+                    Button {
+                        AppDelegate.shared.pasteRichImagesOnly(item, mini: model.mini)
+                    } label: {
+                        Label("仅贴图", systemImage: "photo.on.rectangle")
+                    }.help("仅粘贴全部 \(richImages.count) 张图片")
+                }
                 if let url = p.body.webURL {
                     Button { AppDelegate.shared.openURL(url, fromMini: model.mini) } label: {
                         Label("浏览器打开", systemImage: "safari")
@@ -1281,7 +1427,11 @@ private struct PreviewPane: View {
             item.bytes < 1024
             ? "\(item.bytes) B" : ByteCountFormatter.string(fromByteCount: Int64(item.bytes), countStyle: .file)
         switch item.kind {
-        case .text: return "\(detail?.body.count ?? 0) 字符 · \(bytes)"
+        case .text:
+            if !richImages.isEmpty {
+                return "图文混合 · \(detail?.body.count ?? 0) 字符 · \(richImages.count) 张图"
+            }
+            return "\(detail?.body.count ?? 0) 字符 · \(bytes)"
         case .image: return "PNG \(item.width) × \(item.height) · \(bytes)"
         case .file: return "\(detail?.files.count ?? 0) 个文件 · \(bytes)"
         }
@@ -1291,21 +1441,42 @@ private struct PreviewPane: View {
             let db = model.db
             let id = item.id
             let job = Task.detached(priority: .userInitiated) {
-                () throws -> (ClipPayload, NSImage?) in
+                () throws -> (ClipPayload, NSImage?, [(source: RichImageSource, preview: NSImage?)]) in
                 try Task.checkCancellation()
                 let p = try db.payload(id)
                 try Task.checkCancellation()
                 var image: NSImage?
+                var rich: [(source: RichImageSource, preview: NSImage?)] = []
                 if p.kind == .image {
                     image = NSImage(contentsOf: db.imageURL(p.hash))
+                } else if p.kind == .text {
+                    let blocks = PasteEngine.richBlocks(for: p)
+                    let sources = blocks.compactMap { block -> RichImageSource? in
+                        if case .image(let src) = block { return src }
+                        return nil
+                    }
+                    rich = sources.map { src in
+                        let preview: NSImage?
+                        if let path = src.localPath,
+                            let cg = DatabaseManager.scaled(URL(fileURLWithPath: path), limit: 960)
+                        {
+                            preview = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                        } else if let data = src.loadData() {
+                            preview = NSImage(data: data)
+                        } else {
+                            preview = nil
+                        }
+                        return (src, preview)
+                    }
                 }
-                return (p, image)
+                return (p, image, rich)
             }
             let result = try await withTaskCancellationHandler(
                 operation: { try await job.value }, onCancel: { job.cancel() })
             guard !Task.isCancelled else { return }
             detail = result.0
             image = result.1
+            richImages = result.2
             activeFileIndex = 0
             failure = nil
         } catch { if !Task.isCancelled { failure = error.localizedDescription } }

@@ -95,6 +95,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             db, settings, changed: { [weak self] in self?.changed() },
             error: { HUD.shared.show($0.localizedDescription) })
         clipboard?.start()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self, let db = self.db else { return }
+            let prefs = self.settings.value
+            let updated = db.backfillRecentRichImages(
+                limit: 40, compress: prefs.compressImages, quality: prefs.imageCompressionQuality)
+            if updated > 0 {
+                DispatchQueue.main.async { self.changed() }
+            }
+        }
         scheduledClean()
         DispatchQueue.main.async {
             if self.main == nil { self.main = MainPanelController(db: self.db, settings: self.settings) }
@@ -327,12 +336,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.releaseIdleResources()
         }
     }
-    func paste(_ item: ClipboardItem, plain: Bool, mini: Bool) {
+    func paste(_ item: ClipboardItem, plain: Bool, mini: Bool, forceRawHTML: Bool = false) {
         do {
-            let contents = try PasteEngine.contents(db.payload(item.id), plain: plain, store: db)
+            let payload = try db.payload(item.id)
+            let dest = mini ? target : mainTarget
+            if !plain && !forceRawHTML && payload.kind == .text
+                && !RichMediaExtractor.isNativeHTMLRichPasteTarget(bundleID: dest?.bundleIdentifier)
+            {
+                let rich = PasteEngine.richPasteSteps(for: payload, imagesOnly: false)
+                if !rich.steps.isEmpty {
+                    let hud = rich.hasText
+                        ? "已粘贴图文（文字 + \(rich.imageCount) 张图）"
+                        : "已粘贴 \(rich.imageCount) 张图片"
+                    deliverRichSteps(
+                        rich.steps,
+                        fallbackFiles: rich.fileFallbacks.isEmpty ? nil : rich.fileFallbacks,
+                        completionMessage: hud,
+                        mini: mini,
+                        ids: [item.id]
+                    )
+                    return
+                }
+            }
+            let contents = try PasteEngine.contents(payload, plain: plain, store: db)
             deliver(contents, mini: mini, ids: [item.id])
         } catch {
             HUD.shared.show(error.localizedDescription)
+        }
+    }
+    func pasteRichImagesOnly(_ item: ClipboardItem, mini: Bool) {
+        do {
+            let payload = try db.payload(item.id)
+            let rich = PasteEngine.richPasteSteps(for: payload, imagesOnly: true)
+            guard !rich.steps.isEmpty else {
+                HUD.shared.show("未找到可粘贴的内嵌图片")
+                return
+            }
+            deliverRichSteps(
+                rich.steps,
+                fallbackFiles: rich.fileFallbacks.isEmpty ? nil : rich.fileFallbacks,
+                completionMessage: "已粘贴 \(rich.imageCount) 张图片",
+                mini: mini,
+                ids: [item.id]
+            )
+        } catch {
+            HUD.shared.show(error.localizedDescription)
+        }
+    }
+    func pasteRichSingleImage(_ source: RichImageSource, itemID: Int64, mini: Bool) {
+        guard let raw = source.loadData(),
+            let item = PasteEngine.imagePasteboardItem(fromData: raw, ext: source.fileExtension)
+        else {
+            HUD.shared.show("图片读取失败")
+            return
+        }
+        deliver([item], mini: mini, ids: [itemID])
+    }
+    private func deliverRichSteps(
+        _ steps: [PasteEngine.SequenceStep],
+        fallbackFiles: [NSPasteboardItem]?,
+        completionMessage: String,
+        mini: Bool,
+        ids: [Int64]
+    ) {
+        PasteEngine.pasteSequence(
+            steps,
+            fallbackFiles: fallbackFiles,
+            completionMessage: completionMessage,
+            into: mini ? target : mainTarget
+        ) {
+            if mini {
+                self.mini?.panel.resignKey()
+            } else if !settings.value.stayOpen {
+                main?.hide()
+            } else {
+                main?.panel.resignKey()
+            }
+        } didPaste: {
+            do {
+                try self.db.incrementPasteCounts(ids)
+                self.changed()
+            } catch { HUD.shared.show(error.localizedDescription) }
         }
     }
     func deliver(_ contents: [NSPasteboardItem], mini: Bool, ids: [Int64]) {
@@ -353,10 +437,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func deliverSequence(_ payloads: [ClipPayload], plain: Bool, mini: Bool, ids: [Int64]) {
         do {
-            let steps: [PasteEngine.SequenceStep] = try payloads.map { p in
+            let dest = mini ? target : mainTarget
+            let expandRich = !plain && !RichMediaExtractor.isNativeHTMLRichPasteTarget(bundleID: dest?.bundleIdentifier)
+            var steps: [PasteEngine.SequenceStep] = []
+            for p in payloads {
+                if expandRich && p.kind == .text {
+                    let rich = PasteEngine.richPasteSteps(for: p, imagesOnly: false)
+                    if !rich.steps.isEmpty {
+                        steps.append(contentsOf: rich.steps)
+                        continue
+                    }
+                }
                 let items = try PasteEngine.contents(p, plain: plain, store: db)
                 let delay: TimeInterval = (p.kind == .image || p.kind == .file) ? 0.26 : 0.15
-                return PasteEngine.SequenceStep(items: items, delayAfter: delay)
+                steps.append(PasteEngine.SequenceStep(items: items, delayAfter: delay))
             }
             var fallbackFiles: [NSPasteboardItem]? = nil
             if !plain && payloads.allSatisfy({ $0.kind == .image || $0.kind == .file }) {
@@ -374,7 +468,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     return f
                 }
             }
-            PasteEngine.pasteSequence(steps, fallbackFiles: fallbackFiles, into: mini ? target : mainTarget) {
+            PasteEngine.pasteSequence(steps, fallbackFiles: fallbackFiles, into: dest) {
                 if mini {
                     self.mini?.panel.resignKey()
                 } else if !settings.value.stayOpen {

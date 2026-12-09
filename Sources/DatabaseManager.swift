@@ -72,7 +72,7 @@ final class DatabaseManager {
 
     init(root: URL = standardRoot) throws {
         self.root = root
-        for dir in ["", "images", "thumbs"] {
+        for dir in ["", "images", "thumbs", "rich_images"] {
             try fm.createDirectory(
                 at: root.appendingPathComponent(dir), withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700])
@@ -166,6 +166,58 @@ final class DatabaseManager {
         root.appendingPathComponent("images/\(hash).\(ext)")
     }
     private func thumbURL(_ hash: String) -> URL { root.appendingPathComponent("thumbs/\(hash).jpg") }
+    private var richImagesDir: URL { root.appendingPathComponent("rich_images", isDirectory: true) }
+
+    func cacheRichImage(_ source: RichImageSource, compress: Bool = true, quality: Double = 0.88) -> String? {
+        guard let raw = source.loadData(), !raw.isEmpty else { return nil }
+        let prepared: (data: Data, ext: String)
+        let srcExt = source.fileExtension.lowercased()
+        if srcExt == "gif" {
+            prepared = (raw, "gif")
+        } else {
+            prepared = Self.prepareImageForStorage(rawData: raw, compress: compress, quality: quality)
+        }
+        let digest = ClipPayload.hex(SHA256.hash(data: prepared.data))
+        let dest = richImagesDir.appendingPathComponent("\(digest).\(prepared.ext)")
+        if !fm.fileExists(atPath: dest.path) {
+            do {
+                try prepared.data.write(to: dest, options: .atomic)
+            } catch {
+                return source.localPath
+            }
+        }
+        return dest.path
+    }
+
+    @discardableResult func backfillRecentRichImages(
+        limit: Int = 40,
+        compress: Bool = true,
+        quality: Double = 0.88,
+        sdkStorageRoots: [URL]? = nil
+    ) -> Int {
+        lock.lock()
+        let candidates = (try? query(
+            "SELECT id, html FROM items WHERE kind='text' AND paths='[]' AND html IS NOT NULL ORDER BY time DESC LIMIT ?",
+            [.num(Int64(limit))]
+        ) { ($0.num(0), $0.blob(1)) }) ?? []
+        lock.unlock()
+        var updated = 0
+        for (itemID, htmlData) in candidates {
+            guard let htmlData else { continue }
+            let images = RichMediaExtractor.extractImages(html: htmlData, sdkStorageRoots: sdkStorageRoots)
+            guard !images.isEmpty else { continue }
+            let cached = images.compactMap { cacheRichImage($0, compress: compress, quality: quality) }
+            guard !cached.isEmpty,
+                let encoded = try? JSONEncoder().encode(cached),
+                let pathsJSON = String(data: encoded, encoding: .utf8)
+            else { continue }
+            lock.lock()
+            let ok = (try? run("UPDATE items SET paths=? WHERE id=? AND paths='[]'", [.str(pathsJSON), .num(itemID)])) != nil
+            lock.unlock()
+            if ok { updated += 1 }
+        }
+        return updated
+    }
 
     private static func hasRealTransparency(_ cg: CGImage) -> Bool {
         let info = cg.alphaInfo
@@ -271,7 +323,10 @@ final class DatabaseManager {
         let preview: String
         switch p.kind {
         case .image: preview = "图片"
-        case .text: preview = String(p.body.prefix(130)).replacingOccurrences(of: "\n", with: " ")
+        case .text:
+            let compact = String(p.body.prefix(130)).replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            preview = compact.isEmpty && !p.files.isEmpty ? "图文（\(p.files.count) 张图片）" : String(p.body.prefix(130)).replacingOccurrences(of: "\n", with: " ")
         case .file: preview = p.files.map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: "、")
         }
         try run(
@@ -387,18 +442,22 @@ final class DatabaseManager {
             """, values + [.num(Int64(limit)), .num(Int64(offset))]
         ) { r in
             let kind = ClipKind(rawValue: r.str(2)) ?? .text
-            let firstPath: String?
-            if kind == .file {
-                let raw = r.str(12)
-                firstPath = (try? JSONDecoder().decode([String].self, from: Data(raw.utf8)))?.first
+            let rawPaths = r.str(12)
+            let decodedPaths: [String]
+            if rawPaths != "[]" && !rawPaths.isEmpty {
+                decodedPaths = (try? JSONDecoder().decode([String].self, from: Data(rawPaths.utf8))) ?? []
             } else {
-                firstPath = nil
+                decodedPaths = []
             }
+            let firstPath = kind == .file ? decodedPaths.first : nil
+            let richCount = kind == .text ? decodedPaths.count : 0
+            let firstRichPath = kind == .text ? decodedPaths.first : nil
             return ClipboardItem(
                 id: r.num(0), hash: r.str(1), kind: kind,
                 preview: r.str(3), time: Date(timeIntervalSince1970: sqlite3_column_double(r.s, 4)), app: r.str(5),
                 favorite: r.num(6) != 0, pinned: r.num(7) != 0, bytes: Int(r.num(8)), width: Int(r.num(9)),
-                height: Int(r.num(10)), note: r.str(11), firstFilePath: firstPath)
+                height: Int(r.num(10)), note: r.str(11), firstFilePath: firstPath,
+                richImageCount: richCount, firstRichImagePath: firstRichPath)
         }
     }
     private func id(_ hash: String) throws -> Int64? {
@@ -489,7 +548,7 @@ final class DatabaseManager {
             return targetId
         }
         try run(
-            "UPDATE items SET hash=?,body=?,preview=?,bytes=?,rtf=NULL,html=NULL WHERE id=? AND kind='text'",
+            "UPDATE items SET hash=?,body=?,preview=?,bytes=?,paths='[]',rtf=NULL,html=NULL WHERE id=? AND kind='text'",
             [
                 .str(p.hash), .str(text), .str(String(text.prefix(130)).replacingOccurrences(of: "\n", with: " ")),
                 .num(Int64(p.bytes)), .num(id),
@@ -570,7 +629,7 @@ final class DatabaseManager {
     func storageUsage() -> StorageUsage {
         let imagesDir = root.appendingPathComponent("images")
         let thumbsDir = root.appendingPathComponent("thumbs")
-        let imgBytes = directoryBytes(imagesDir) + directoryBytes(thumbsDir)
+        let imgBytes = directoryBytes(imagesDir) + directoryBytes(thumbsDir) + directoryBytes(richImagesDir)
         let dbBytes =
             fileSize(root.appendingPathComponent("history.sqlite"))
             + fileSize(root.appendingPathComponent("history.sqlite-wal"))
@@ -648,7 +707,14 @@ final class DatabaseManager {
     private func sweepOrphanMedia() -> Int64 {
         lock.lock()
         let validHashes = Set((try? query("SELECT hash FROM items WHERE kind='image'") { $0.str(0) }) ?? [])
+        let richPathsRaw = (try? query("SELECT paths FROM items WHERE kind='text' AND paths<>'[]'") { $0.str(0) }) ?? []
         lock.unlock()
+        var validRichFiles = Set<String>()
+        for raw in richPathsRaw {
+            if let paths = try? JSONDecoder().decode([String].self, from: Data(raw.utf8)) {
+                for p in paths { validRichFiles.insert(URL(fileURLWithPath: p).lastPathComponent) }
+            }
+        }
         var freed: Int64 = 0
         for sub in ["images", "thumbs"] {
             let dir = root.appendingPathComponent(sub)
@@ -658,6 +724,14 @@ final class DatabaseManager {
             for url in urls {
                 let stem = url.deletingPathExtension().lastPathComponent
                 if !validHashes.contains(stem) {
+                    freed += fileSize(url)
+                    try? fm.removeItem(at: url)
+                }
+            }
+        }
+        if let urls = try? fm.contentsOfDirectory(at: richImagesDir, includingPropertiesForKeys: [.fileSizeKey]) {
+            for url in urls {
+                if !validRichFiles.contains(url.lastPathComponent) {
                     freed += fileSize(url)
                     try? fm.removeItem(at: url)
                 }

@@ -145,17 +145,48 @@ final class ClipboardMonitor {
                             width: info[kCGImagePropertyPixelWidth] as? Int ?? 0,
                             height: info[kCGImagePropertyPixelHeight] as? Int ?? 0)
                     } else {
-                        func rich(_ type: NSPasteboard.PasteboardType) -> Data? {
-                            guard let d = pb.data(forType: type), d.count <= 512 * 1024 else { return nil }
+                        func rich(_ type: NSPasteboard.PasteboardType, limit: Int = 512 * 1024) -> Data? {
+                            guard let d = pb.data(forType: type), d.count <= limit else { return nil }
                             return d
                         }
                         let rtf = rich(.rtf)
-                        let html = rich(.html)
+                        let rawHTML = rich(.html, limit: 12 * 1024 * 1024)
+                        let html = rawHTML.flatMap { $0.count <= 512 * 1024 ? $0 : nil }
                         let value =
                             pb.string(forType: .string)
                             ?? rtf.flatMap { NSAttributedString(rtf: $0, documentAttributes: nil)?.string }
-                        guard let value, !value.isEmpty else { return }
-                        payload = .text(value, rtf: rtf, html: html, app: name, bundle: sourceID)
+                            ?? ""
+                        let extractedImages = rawHTML.map { RichMediaExtractor.extractImages(html: $0) } ?? []
+                        let cachedRichPaths = extractedImages.compactMap {
+                            self.store.cacheRichImage(
+                                $0, compress: prefs.compressImages, quality: prefs.imageCompressionQuality)
+                        }
+                        let trimmedValue = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmedValue.isEmpty && cachedRichPaths.isEmpty {
+                            return
+                        }
+                        if trimmedValue.isEmpty && cachedRichPaths.count == 1,
+                            let onlyRaw = try? Data(contentsOf: URL(fileURLWithPath: cachedRichPaths[0]), options: .mappedIfSafe),
+                            let src = CGImageSourceCreateWithData(onlyRaw as CFData, nil),
+                            let info = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+                        {
+                            if let cg = CGImageSourceCreateImageAtIndex(src, 0, nil),
+                                let converted = try? QRCodeHelper.png(cg)
+                            {
+                                png = converted
+                            } else {
+                                png = onlyRaw
+                            }
+                            guard let png else { return }
+                            payload = ClipPayload(
+                                hash: ClipPayload.hex(SHA256.hash(data: png)), kind: .image, body: "",
+                                app: name, bundle: sourceID, bytes: png.count,
+                                width: info[kCGImagePropertyPixelWidth] as? Int ?? 0,
+                                height: info[kCGImagePropertyPixelHeight] as? Int ?? 0)
+                        } else {
+                            payload = .text(
+                                value, rtf: rtf, html: html, files: cachedRichPaths, app: name, bundle: sourceID)
+                        }
                     }
                     guard pb.changeCount == version else { return }
                     let fresh = try self.store.capture(

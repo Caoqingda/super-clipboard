@@ -81,6 +81,103 @@ enum PasteEngine {
         item.setString(text, forType: .string)
         if !write([item]) { HUD.shared.show("写入剪贴板失败") }
     }
+    static func imagePasteboardItem(fromData raw: Data, ext: String) -> NSPasteboardItem? {
+        let item = NSPasteboardItem()
+        let lower = ext.lowercased()
+        if lower == "png" {
+            item.setData(raw, forType: .png)
+            return item
+        }
+        if lower == "jpg" || lower == "jpeg" {
+            item.setData(raw, forType: NSPasteboard.PasteboardType("public.jpeg"))
+        }
+        if let src = CGImageSourceCreateWithData(raw as CFData, nil),
+            let cg = CGImageSourceCreateImageAtIndex(src, 0, nil),
+            let pngBytes = try? QRCodeHelper.png(cg)
+        {
+            item.setData(pngBytes, forType: .png)
+            return item
+        }
+        if let img = NSImage(data: raw), let tiff = img.tiffRepresentation {
+            item.setData(tiff, forType: .tiff)
+            return item
+        }
+        return lower == "jpg" || lower == "jpeg" ? item : nil
+    }
+
+    static func imagePasteboardItem(from url: URL) throws -> NSPasteboardItem {
+        let raw = try Data(contentsOf: url, options: .mappedIfSafe)
+        if let item = imagePasteboardItem(fromData: raw, ext: url.pathExtension) {
+            return item
+        }
+        throw ClipError("无法读取图片数据")
+    }
+
+    static func copyImage(from source: RichImageSource) {
+        guard let raw = source.loadData(),
+            let item = imagePasteboardItem(fromData: raw, ext: source.fileExtension)
+        else {
+            HUD.shared.show("图片读取失败")
+            return
+        }
+        if write([item]) {
+            HUD.shared.show("已复制图片")
+        } else {
+            HUD.shared.show("写入剪贴板失败")
+        }
+    }
+
+    static func richBlocks(for p: ClipPayload) -> [RichBlock] {
+        guard p.kind == .text else { return [] }
+        return RichMediaExtractor.extractBlocks(
+            html: p.html, plainText: p.body, fallbackImagePaths: p.files
+        )
+    }
+
+    static func richPasteSteps(
+        for p: ClipPayload, imagesOnly: Bool = false
+    ) -> (steps: [SequenceStep], imageCount: Int, hasText: Bool, fileFallbacks: [NSPasteboardItem]) {
+        let blocks = richBlocks(for: p)
+        let hasImages = blocks.contains {
+            if case .image = $0 { return true }
+            return false
+        }
+        guard hasImages else { return ([], 0, false, []) }
+
+        var steps: [SequenceStep] = []
+        var imageCount = 0
+        var hasText = false
+        var fileFallbacks: [NSPasteboardItem] = []
+
+        for (index, block) in blocks.enumerated() {
+            switch block {
+            case .text(let rawText):
+                guard !imagesOnly else { continue }
+                let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                let hasNextBlock = index < blocks.count - 1
+                let textToPaste = hasNextBlock ? trimmed + "\n" : trimmed
+                let item = NSPasteboardItem()
+                item.setString(textToPaste, forType: .string)
+                steps.append(SequenceStep(items: [item], delayAfter: 0.16))
+                hasText = true
+            case .image(let source):
+                guard let raw = source.loadData(),
+                    let imgItem = imagePasteboardItem(fromData: raw, ext: source.fileExtension)
+                else { continue }
+                steps.append(SequenceStep(items: [imgItem], delayAfter: 0.30))
+                imageCount += 1
+                if let path = source.localPath, FileManager.default.fileExists(atPath: path) {
+                    let f = NSPasteboardItem()
+                    f.setString(URL(fileURLWithPath: path).absoluteString, forType: .fileURL)
+                    fileFallbacks.append(f)
+                }
+            }
+        }
+        guard imageCount > 0 else { return ([], 0, false, []) }
+        return (steps, imageCount, hasText, fileFallbacks)
+    }
+
     static func contents(_ p: ClipPayload, plain: Bool, store: DatabaseManager) throws -> [NSPasteboardItem] {
         let item = NSPasteboardItem()
         if plain {
@@ -92,24 +189,7 @@ enum PasteEngine {
                 if let rtf = p.rtf { item.setData(rtf, forType: .rtf) }
                 if let html = p.html { item.setData(html, forType: .html) }
             case .image:
-                let url = store.imageURL(p.hash)
-                let raw = try Data(contentsOf: url, options: .mappedIfSafe)
-                let ext = url.pathExtension.lowercased()
-                if ext == "png" {
-                    item.setData(raw, forType: .png)
-                } else {
-                    if ext == "jpg" || ext == "jpeg" {
-                        item.setData(raw, forType: NSPasteboard.PasteboardType("public.jpeg"))
-                    }
-                    if let src = CGImageSourceCreateWithData(raw as CFData, nil),
-                        let cg = CGImageSourceCreateImageAtIndex(src, 0, nil),
-                        let pngBytes = try? QRCodeHelper.png(cg)
-                    {
-                        item.setData(pngBytes, forType: .png)
-                    } else if let img = NSImage(data: raw), let tiff = img.tiffRepresentation {
-                        item.setData(tiff, forType: .tiff)
-                    }
-                }
+                return [try imagePasteboardItem(from: store.imageURL(p.hash))]
             case .file:
                 return p.files.map { path in
                     let f = NSPasteboardItem()
@@ -128,6 +208,7 @@ enum PasteEngine {
     static func pasteSequence(
         _ steps: [SequenceStep],
         fallbackFiles: [NSPasteboardItem]? = nil,
+        completionMessage: String? = nil,
         into target: NSRunningApplication?,
         afterStart: () -> Void,
         didPaste: @escaping () -> Void
@@ -174,7 +255,7 @@ enum PasteEngine {
         func runStep(_ index: Int) {
             guard index < steps.count else {
                 didPaste()
-                HUD.shared.show("已按顺序粘贴 \(steps.count) 项")
+                HUD.shared.show(completionMessage ?? "已按顺序粘贴 \(steps.count) 项")
                 return
             }
             guard !target.isTerminated else { return }

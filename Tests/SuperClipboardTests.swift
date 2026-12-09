@@ -435,6 +435,125 @@ struct SuperClipboardTestRunner {
             check(latestBlocked.status == 403, "expected 403 for /api/latest when global macToPhone is false, got \(latestBlocked.status)")
         }
 
+        // 8. Rich HTML mixed text + images extraction (Feishu/Lark patterns, file://, data URI, DB backfill & cleanup)
+        runTest("RichMediaExtractor & DB rich-image caching") {
+            let dir = try makeTempDir("rich-media")
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            let jpg1Data = try makeTestImageData(width: 120, height: 80, alpha: 255, format: .jpeg)
+            let jpg2Data = try makeTestImageData(width: 160, height: 90, alpha: 255, format: .jpeg)
+            let png3Data = try makeTestImageData(width: 64, height: 64, alpha: 180, format: .png)
+
+            // Mock LarkShell sdk_storage + OptimizeImage with spaces in path
+            let sdkRoot = dir.appendingPathComponent("LarkShell/sdk_storage", isDirectory: true)
+            let sdkImages = sdkRoot.appendingPathComponent("acct123/resources/images", isDirectory: true)
+            let optDir = dir.appendingPathComponent("Application Support/OptimizeImage", isDirectory: true)
+            try FileManager.default.createDirectory(at: sdkImages, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: optDir, withIntermediateDirectories: true)
+
+            let origin1 = sdkImages.appendingPathComponent("img_v3_aaa.jpg")
+            let origin2 = sdkImages.appendingPathComponent("img_v3_bbb.jpg")
+            let optImg = optDir.appendingPathComponent("local shot.jpeg")
+            try jpg1Data.write(to: origin1)
+            try jpg2Data.write(to: origin2)
+            try jpg1Data.write(to: optImg)
+
+            // Pattern 1: Feishu rich message with data-origin-file + duplicate <lark-sw> block
+            let html1 = """
+            <meta charset='utf-8'><html><body>
+            <div data-lark-html-role="root">
+              <div class="rich-text-paragraph"><span>你好</span></div>
+              <figure class="rich-text-image"><img src="native-resource://sdk/image?key=img_v3_aaa_MIDDLE_WEBP" data-origin-file="\(origin1.path)" /></figure>
+              <div class="rich-text-paragraph"><span>中间说明</span></div>
+              <figure class="rich-text-image"><img src="native-resource://sdk/image?key=img_v3_bbb_MIDDLE_WEBP" data-origin-file="\(origin2.path)" /></figure>
+            </div>
+            <lark-sw data-content="&lt;img data-origin-file=&quot;\(origin1.path)&quot; /&gt;"></lark-sw>
+            </body></html>
+            """
+            let blocks1 = RichMediaExtractor.extractBlocks(
+                html: Data(html1.utf8), plainText: "你好\n中间说明", sdkStorageRoots: [sdkRoot]
+            )
+            check(blocks1.count == 4, "expected 4 interleaved blocks, got \(blocks1.count)")
+            if blocks1.count == 4 {
+                check(blocks1[0] == .text("你好"), "expected first block '你好'")
+                if case .image(let imgA) = blocks1[1] {
+                    check(imgA.localPath == origin1.path, "expected origin1 path")
+                } else { check(false, "expected image at index 1") }
+                check(blocks1[2] == .text("中间说明"), "expected third block '中间说明'")
+                if case .image(let imgB) = blocks1[3] {
+                    check(imgB.localPath == origin2.path, "expected origin2 path")
+                } else { check(false, "expected image at index 3") }
+            }
+
+            // Pattern 2: native-resource://sdk/image?...&path=... with '+' space encoding
+            let encodedPlusPath = optImg.path
+                .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)!
+                .replacingOccurrences(of: "%20", with: "+")
+            let html2 = """
+            <div><span>发送图片</span><img data-origin-file="" src="native-resource://sdk/image?resource_type=image&amp;path=\(encodedPlusPath)&amp;width=120" /></div>
+            """
+            let blocks2 = RichMediaExtractor.extractBlocks(
+                html: Data(html2.utf8), plainText: "发送图片", sdkStorageRoots: [sdkRoot]
+            )
+            check(blocks2.count == 2, "expected 2 blocks for + encoded path, got \(blocks2.count)")
+            if blocks2.count == 2, case .image(let imgOpt) = blocks2[1] {
+                check(imgOpt.localPath == optImg.path, "expected decoded local shot.jpeg path, got \(imgOpt.localPath ?? "nil")")
+            } else { check(false, "expected resolved image for pattern 2") }
+
+            // Pattern 3: imkey:// only (no data-origin-file), resolved via sdk_storage lookup stripping _MIDDLE_WEBP
+            let html3 = """
+            <div><img data-lark-image-uri="imkey://img_v3_bbb?visit_info=1" src="native-resource://sdk/image?key=img_v3_bbb_MIDDLE_WEBP" /></div>
+            <div>后置文字</div>
+            """
+            let blocks3 = RichMediaExtractor.extractBlocks(
+                html: Data(html3.utf8), plainText: "后置文字", sdkStorageRoots: [sdkRoot]
+            )
+            check(blocks3.count == 2, "expected 2 blocks for imkey lookup, got \(blocks3.count)")
+            if blocks3.count == 2, case .image(let imgKey) = blocks3[0] {
+                let resolvedGot = URL(fileURLWithPath: imgKey.localPath ?? "").resolvingSymlinksInPath().path
+                let resolvedExp = origin2.resolvingSymlinksInPath().path
+                check(resolvedGot == resolvedExp, "expected sdk_storage full-res match, got \(resolvedGot) vs \(resolvedExp)")
+            } else { check(false, "expected image at index 0 for pattern 3") }
+            check(blocks3.last == .text("后置文字"), "expected trailing text preserved")
+
+            // Pattern 4: generic file:// + inline data:image/png;base64
+            let b64 = png3Data.base64EncodedString()
+            let html4 = """
+            <p>混合</p><img src="\(origin1.absoluteString)"><img src="data:image/png;base64,\(b64)">
+            """
+            let blocks4 = RichMediaExtractor.extractBlocks(
+                html: Data(html4.utf8), plainText: "混合", sdkStorageRoots: []
+            )
+            check(blocks4.count == 3, "expected 3 blocks for file:// + data URI, got \(blocks4.count)")
+
+            // Target bundle detection
+            check(RichMediaExtractor.isNativeHTMLRichPasteTarget(bundleID: "com.electron.lark"), "Lark should keep native HTML")
+            check(!RichMediaExtractor.isNativeHTMLRichPasteTarget(bundleID: "com.example.chat"), "Non-Lark apps should expand rich sequence")
+
+            // DatabaseManager backfill + fetch richImageCount + edit clears paths + orphan sweep
+            let dbDir = dir.appendingPathComponent("db", isDirectory: true)
+            let db = try DatabaseManager(root: dbDir)
+            let legacy = ClipPayload.text("你好", html: Data(html1.utf8), app: "飞书", bundle: "com.electron.lark")
+            try db.capture(legacy)
+            let before = try db.fetch()
+            check(before.first?.richImageCount == 0, "expected 0 richImageCount before backfill")
+
+            let backfilled = db.backfillRecentRichImages(limit: 10, sdkStorageRoots: [sdkRoot])
+            check(backfilled == 1, "expected 1 item backfilled, got \(backfilled)")
+            let after = try db.fetch()
+            check(after.first?.richImageCount == 2, "expected richImageCount == 2 after backfill")
+            check(after.first?.firstRichImagePath != nil, "expected firstRichImagePath populated")
+
+            let storedPayload = try db.payload(after[0].id)
+            check(storedPayload.files.count == 2, "expected 2 cached rich_images paths")
+            check(storedPayload.files.allSatisfy { FileManager.default.fileExists(atPath: $0) }, "cached rich_images should exist")
+
+            // Editing text clears paths; clean() sweeps now-orphan rich_images
+            try db.edit(after[0].id, text: "纯文本已编辑")
+            _ = try db.clean(days: 0, maxStorageMB: 0)
+            check(storedPayload.files.allSatisfy { !FileManager.default.fileExists(atPath: $0) }, "orphan rich_images should be swept after edit")
+        }
+
         print("Tests finished: \(passedTests) passed, \(failedTests) failed.")
         if failedTests > 0 {
             exit(1)

@@ -276,8 +276,25 @@ final class HistoryState: ObservableObject {
                 menu.addItem(
                     ActionItem(title) { do { try body() } catch { HUD.shared.show(error.localizedDescription) } })
             }
-            action("粘贴原格式") { AppDelegate.shared.paste(item, plain: false, mini: self.mini) }
-            action("粘贴为纯文本") { AppDelegate.shared.paste(item, plain: true, mini: self.mini) }
+            let rich = PasteEngine.richPasteSteps(for: p, imagesOnly: false)
+            if rich.imageCount > 0 {
+                let primaryTitle = rich.hasText
+                    ? "粘贴图文（文字 + \(rich.imageCount) 张图）"
+                    : "粘贴全部图片（\(rich.imageCount) 张）"
+                action(primaryTitle) { AppDelegate.shared.paste(item, plain: false, mini: self.mini) }
+                action("仅粘贴图片（\(rich.imageCount) 张）") {
+                    AppDelegate.shared.pasteRichImagesOnly(item, mini: self.mini)
+                }
+                action("仅粘贴纯文本") { AppDelegate.shared.paste(item, plain: true, mini: self.mini) }
+                if p.html != nil {
+                    action("粘贴原始富文本（飞书等）") {
+                        AppDelegate.shared.paste(item, plain: false, mini: self.mini, forceRawHTML: true)
+                    }
+                }
+            } else {
+                action("粘贴原格式") { AppDelegate.shared.paste(item, plain: false, mini: self.mini) }
+                action("粘贴为纯文本") { AppDelegate.shared.paste(item, plain: true, mini: self.mini) }
+            }
             action("放大预览（空格）") { AppDelegate.shared.toggleQuickPreview(item) }
             menu.addItem(.separator())
             action(item.favorite ? "取消收藏" : "收藏") {
@@ -351,12 +368,19 @@ final class HistoryState: ObservableObject {
         do {
             let ids = checked
             let payloads = try ids.map { try db.payload($0) }
+            if payloads.count == 1, let onlyID = ids.first, let onlyItem = items.first(where: { $0.id == onlyID }) {
+                AppDelegate.shared.paste(onlyItem, plain: plain, mini: mini)
+                return
+            }
             if payloads.count == 1, let only = payloads.first {
                 let contents = try PasteEngine.contents(only, plain: plain, store: db)
                 AppDelegate.shared.deliver(contents, mini: mini, ids: ids)
                 return
             }
-            if payloads.allSatisfy({ $0.kind == .text }) {
+            let hasRichMixed = !plain && payloads.contains {
+                $0.kind == .text && PasteEngine.richPasteSteps(for: $0, imagesOnly: false).imageCount > 0
+            }
+            if payloads.allSatisfy({ $0.kind == .text }) && !hasRichMixed {
                 let text = payloads.map(\.plain).joined(separator: separator)
                 let item = NSPasteboardItem()
                 item.setString(text, forType: .string)

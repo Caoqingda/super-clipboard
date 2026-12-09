@@ -34,10 +34,12 @@ struct ClipboardItem: Identifiable, Hashable {
     let height: Int
     let note: String
     let firstFilePath: String?
+    let richImageCount: Int
+    let firstRichImagePath: String?
 
     init(id: Int64, hash: String, kind: ClipKind, preview: String, time: Date, app: String,
          favorite: Bool, pinned: Bool, bytes: Int, width: Int, height: Int, note: String = "",
-         firstFilePath: String? = nil) {
+         firstFilePath: String? = nil, richImageCount: Int = 0, firstRichImagePath: String? = nil) {
         self.id = id
         self.hash = hash
         self.kind = kind
@@ -51,6 +53,8 @@ struct ClipboardItem: Identifiable, Hashable {
         self.height = height
         self.note = note
         self.firstFilePath = firstFilePath
+        self.richImageCount = richImageCount
+        self.firstRichImagePath = firstRichImagePath
     }
 }
 
@@ -76,15 +80,21 @@ struct ClipPayload: Codable {
     var note = ""
     var plain: String { kind == .file ? files.joined(separator: "\n") : body }
 
-    static func text(_ value: String, rtf: Data? = nil, html: Data? = nil, app: String, bundle: String) -> Self {
+    static func text(
+        _ value: String, rtf: Data? = nil, html: Data? = nil, files: [String] = [], app: String, bundle: String
+    ) -> Self {
         var digest = SHA256()
-        for data in [Data(value.utf8), rtf ?? Data(), html ?? Data()] {
+        var components: [Data] = [Data(value.utf8), rtf ?? Data(), html ?? Data()]
+        if !files.isEmpty {
+            components.append(Data(files.joined(separator: "\0").utf8))
+        }
+        for data in components {
             var length = UInt64(data.count).bigEndian
             withUnsafeBytes(of: &length) { digest.update(bufferPointer: $0) }
             digest.update(data: data)
         }
         return Self(
-            hash: hex(digest.finalize()), kind: .text, body: value, rtf: rtf, html: html,
+            hash: hex(digest.finalize()), kind: .text, body: value, files: files, rtf: rtf, html: html,
             app: app, bundle: bundle, bytes: value.utf8.count)
     }
     static func hex(_ digest: SHA256.Digest) -> String { digest.map { String(format: "%02x", $0) }.joined() }
