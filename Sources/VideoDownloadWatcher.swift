@@ -4,6 +4,27 @@ import Foundation
 final class RichVideoDownloader {
     static let maxAutoDownloadBytes: Int64 = 150 * 1024 * 1024
 
+    static let repoURL = URL(string: "https://github.com/ray204/lark-twin")!
+
+    enum EnvironmentStatus: Equatable {
+        case ready(regionLabel: String, hasCLI: Bool)
+        case notLoggedIn(cliPath: String)
+        case notInstalled
+
+        var isReady: Bool {
+            if case .ready = self { return true }
+            return false
+        }
+
+        var shortLabel: String {
+            switch self {
+            case .ready(let region, _): return "已就绪（\(region)）"
+            case .notLoggedIn: return "未登录（需执行 larkx auth qr）"
+            case .notInstalled: return "未安装 lark-twin (larkx)"
+            }
+        }
+    }
+
     private struct LarkCredentials: Decodable {
         let region: String?
         let cookies: [String: String]
@@ -14,10 +35,10 @@ final class RichVideoDownloader {
             .appendingPathComponent(".larkx/credentials.json")
     }
 
-    static func locateCLI() -> URL? {
+    static func locateCLI(searchPaths: [URL]? = nil) -> URL? {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
-        let candidates = [
+        let candidates = searchPaths ?? [
             home.appendingPathComponent(".local/bin/larkx"),
             URL(fileURLWithPath: "/opt/homebrew/bin/larkx"),
             URL(fileURLWithPath: "/usr/local/bin/larkx"),
@@ -28,19 +49,36 @@ final class RichVideoDownloader {
         return nil
     }
 
-    private static func loadDirectCredentials() -> (domain: String, cookieHeader: String)? {
-        guard let data = try? Data(contentsOf: credentialsURL),
+    private static func loadDirectCredentials(from url: URL? = nil) -> (domain: String, regionLabel: String, cookieHeader: String)? {
+        let targetURL = url ?? credentialsURL
+        guard let data = try? Data(contentsOf: targetURL),
             let creds = try? JSONDecoder().decode(LarkCredentials.self, from: data),
-            !creds.cookies.isEmpty
+            let session = creds.cookies["session"], !session.isEmpty
         else { return nil }
         let region = (creds.region ?? "feishu").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let domain = region == "lark" ? "larksuite.com" : "feishu.cn"
+        let isLark = region == "lark"
+        let domain = isLark ? "larksuite.com" : "feishu.cn"
+        let label = isLark ? "Lark" : "飞书"
         let header = creds.cookies.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
-        return (domain, header)
+        return (domain, label, header)
+    }
+
+    static func checkEnvironment(
+        credentialsFile: URL? = nil,
+        cliSearchPaths: [URL]? = nil
+    ) -> EnvironmentStatus {
+        let cli = locateCLI(searchPaths: cliSearchPaths)
+        if let creds = loadDirectCredentials(from: credentialsFile) {
+            return .ready(regionLabel: creds.regionLabel, hasCLI: cli != nil)
+        }
+        if let cli {
+            return .notLoggedIn(cliPath: cli.path)
+        }
+        return .notInstalled
     }
 
     static var isAvailable: Bool {
-        loadDirectCredentials() != nil || locateCLI() != nil
+        checkEnvironment().isReady
     }
 
     private let lock = NSLock()

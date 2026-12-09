@@ -269,6 +269,7 @@ struct Preferences: Codable, Equatable {
     var lanSyncPeers: [LanSyncPeer] = []
     var lanSyncRevokedPeerIds: [String] = []
     var smartRichPasteOnCmdV = true
+    var autoFetchLarkVideos = true
 
     init() {}
 
@@ -298,6 +299,7 @@ struct Preferences: Codable, Equatable {
         lanSyncPeers = try c.decodeIfPresent([LanSyncPeer].self, forKey: .lanSyncPeers) ?? []
         lanSyncRevokedPeerIds = try c.decodeIfPresent([String].self, forKey: .lanSyncRevokedPeerIds) ?? []
         smartRichPasteOnCmdV = try c.decodeIfPresent(Bool.self, forKey: .smartRichPasteOnCmdV) ?? true
+        autoFetchLarkVideos = try c.decodeIfPresent(Bool.self, forKey: .autoFetchLarkVideos) ?? true
     }
 
     func excludes(_ list: String, app: NSRunningApplication?) -> Bool {

@@ -13,6 +13,7 @@ swiftc -swift-version 5 -warnings-as-errors -target "${arch}-apple-macosx14.0" \
   "$project/Sources/Models.swift" \
   "$project/Sources/QRCodeHelper.swift" \
   "$project/Sources/RichMediaExtractor.swift" \
+  "$project/Sources/VideoDownloadWatcher.swift" \
   "$project/Sources/DatabaseManager.swift" \
   "$project/Sources/LanSyncHTTP.swift" \
   "$project/Sources/LanSyncServer.swift" \

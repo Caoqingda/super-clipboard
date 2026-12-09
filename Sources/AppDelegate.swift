@@ -109,7 +109,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             onUnresolvedRichVideos: { [weak self] itemHash, videos in
                 guard let self else { return }
                 let downloadable = videos.filter { !$0.mediaKey.isEmpty }
-                if RichVideoDownloader.isAvailable, !downloadable.isEmpty {
+                if self.settings.value.autoFetchLarkVideos && RichVideoDownloader.isAvailable, !downloadable.isEmpty {
                     self.startBatchVideoDownload(itemHash: itemHash, videos: downloadable, allowLarge: false)
                 } else {
                     self.videoWatcher?.watch(itemHash: itemHash, unresolvedVideos: videos)

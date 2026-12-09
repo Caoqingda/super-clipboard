@@ -603,6 +603,52 @@ struct SuperClipboardTestRunner {
             check(storedPayload.files.allSatisfy { !FileManager.default.fileExists(atPath: $0) }, "orphan rich_images should be swept after edit")
         }
 
+        // 9. RichVideoDownloader environment detection (notInstalled / notLoggedIn / ready)
+        runTest("RichVideoDownloader environment status detection") {
+            let dir = try makeTempDir("larkx-env")
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            let missingCred = dir.appendingPathComponent("missing.json")
+            let missingCLI = dir.appendingPathComponent("no-larkx")
+
+            // Case 1: neither CLI nor credentials
+            let s1 = RichVideoDownloader.checkEnvironment(credentialsFile: missingCred, cliSearchPaths: [missingCLI])
+            check(s1 == .notInstalled && !s1.isReady, "expected .notInstalled, got \(s1)")
+
+            // Case 2: executable CLI exists, but no credentials
+            let fakeCLI = dir.appendingPathComponent("larkx")
+            try Data("#!/bin/sh\nexit 0\n".utf8).write(to: fakeCLI)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCLI.path)
+            let s2 = RichVideoDownloader.checkEnvironment(credentialsFile: missingCred, cliSearchPaths: [fakeCLI])
+            if case .notLoggedIn(let path) = s2 {
+                check(path == fakeCLI.path && !s2.isReady, "expected .notLoggedIn with CLI path")
+            } else {
+                check(false, "expected .notLoggedIn, got \(s2)")
+            }
+
+            // Case 3: credentials exist without session cookie -> still .notLoggedIn
+            let emptyCred = dir.appendingPathComponent("empty-cred.json")
+            try Data(#"{"region":"feishu","cookies":{"foo":"bar"}}"#.utf8).write(to: emptyCred)
+            let s3 = RichVideoDownloader.checkEnvironment(credentialsFile: emptyCred, cliSearchPaths: [fakeCLI])
+            if case .notLoggedIn = s3 {
+                check(!s3.isReady, "missing session cookie must not be ready")
+            } else {
+                check(false, "expected .notLoggedIn when session missing, got \(s3)")
+            }
+
+            // Case 4: valid feishu credentials -> .ready
+            let validCred = dir.appendingPathComponent("valid-cred.json")
+            try Data(#"{"region":"feishu","cookies":{"session":"abc123"}}"#.utf8).write(to: validCred)
+            let s4 = RichVideoDownloader.checkEnvironment(credentialsFile: validCred, cliSearchPaths: [fakeCLI])
+            check(s4 == .ready(regionLabel: "飞书", hasCLI: true) && s4.isReady, "expected .ready(飞书), got \(s4)")
+
+            // Case 5: valid lark credentials -> .ready(Lark)
+            let larkCred = dir.appendingPathComponent("lark-cred.json")
+            try Data(#"{"region":"lark","cookies":{"session":"xyz789"}}"#.utf8).write(to: larkCred)
+            let s5 = RichVideoDownloader.checkEnvironment(credentialsFile: larkCred, cliSearchPaths: [missingCLI])
+            check(s5 == .ready(regionLabel: "Lark", hasCLI: false) && s5.isReady, "expected .ready(Lark), got \(s5)")
+        }
+
         print("Tests finished: \(passedTests) passed, \(failedTests) failed.")
         if failedTests > 0 {
             exit(1)

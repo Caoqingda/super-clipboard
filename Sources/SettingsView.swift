@@ -47,6 +47,8 @@ struct SettingsView: View {
     @State private var login = false
     @State private var trusted = AXIsProcessTrusted()
     @State private var fullDiskAccess = SettingsView.checkFullDiskAccess()
+    @State private var larkxStatus = RichVideoDownloader.checkEnvironment()
+    @State private var showLarkxGuide = false
     @State private var notice = ""
     @State private var working = false
     @State private var count = 0
@@ -98,6 +100,17 @@ struct SettingsView: View {
         }.frame(minWidth: 680, minHeight: 480)
             .onAppear { refresh() }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
+            .sheet(isPresented: $showLarkxGuide) {
+                LarkxInstallGuideSheet(
+                    status: $larkxStatus,
+                    onVerified: {
+                        settings.value.autoFetchLarkVideos = true
+                        showLarkxGuide = false
+                        HUD.shared.show("larkx 检测通过，已开启飞书视频自动拉取")
+                    },
+                    onClose: { showLarkxGuide = false }
+                )
+            }
             .alert("按当前规则立即清理？", isPresented: $confirmClean) {
                 Button("取消", role: .cancel) {}.pointingHand()
                 Button("清理", role: .destructive) { clean() }.pointingHand()
@@ -149,7 +162,54 @@ struct SettingsView: View {
                         Section("全局快捷键") { ShortcutRecorder(settings: settings) }
                         Section("权限与自动粘贴") {
                             Toggle("跨应用 ⌘V 自动粘贴图文", isOn: $settings.value.smartRichPasteOnCmdV).pointingHand()
-                            Text("复制飞书等富文本图文消息后，切到其他应用直接按 ⌘V 自动依次粘贴文字与全部内嵌图片（飞书内仍保留原生格式；⇧⌘V 纯文本粘贴不受影响）。")
+                            Text("复制飞书等富文本图文消息后，切到其他应用直接按 ⌘V 自动依次粘贴文字与全部内嵌图片/动图（飞书内仍保留原生格式；⇧⌘V 纯文本粘贴不受影响）。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Toggle("自动拉取飞书消息视频", isOn: Binding(
+                                get: { settings.value.autoFetchLarkVideos && larkxStatus.isReady },
+                                set: { wantOn in
+                                    if !wantOn {
+                                        settings.value.autoFetchLarkVideos = false
+                                        return
+                                    }
+                                    let status = RichVideoDownloader.checkEnvironment()
+                                    larkxStatus = status
+                                    if status.isReady {
+                                        settings.value.autoFetchLarkVideos = true
+                                        HUD.shared.show("larkx 环境检测通过，已开启视频自动拉取")
+                                    } else {
+                                        settings.value.autoFetchLarkVideos = false
+                                        showLarkxGuide = true
+                                    }
+                                }
+                            )).pointingHand()
+                            LabeledContent("视频拉取依赖（larkx）") {
+                                HStack(spacing: 8) {
+                                    let dotColor: Color = {
+                                        switch larkxStatus {
+                                        case .ready: return .green
+                                        case .notLoggedIn: return .orange
+                                        case .notInstalled: return .secondary.opacity(0.45)
+                                        }
+                                    }()
+                                    Circle().fill(dotColor).frame(width: 7, height: 7)
+                                    Text(larkxStatus.shortLabel)
+                                        .foregroundStyle(larkxStatus.isReady ? .primary : .secondary)
+                                    Button("重新检测") {
+                                        let status = RichVideoDownloader.checkEnvironment()
+                                        larkxStatus = status
+                                        if status.isReady {
+                                            HUD.shared.show("检测通过：\(status.shortLabel)")
+                                        } else {
+                                            showLarkxGuide = true
+                                        }
+                                    }.pointingHand()
+                                    if !larkxStatus.isReady {
+                                        Button("安装引导…") { showLarkxGuide = true }.pointingHand()
+                                    }
+                                }
+                            }
+                            Text("复制带视频的飞书复合消息时自动并发拉取原视频；依赖本机开源工具 lark-twin（larkx）登录态。未安装不影响图片与 GIF 动图粘贴，仍支持在飞书点击下载后自动关联。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             LabeledContent("辅助功能权限", value: trusted ? "已授权" : "待授权")
@@ -331,6 +391,7 @@ struct SettingsView: View {
     private func refresh() {
         trusted = AXIsProcessTrusted()
         fullDiskAccess = Self.checkFullDiskAccess()
+        larkxStatus = RichVideoDownloader.checkEnvironment()
         login = SMAppService.mainApp.status == .enabled
         count = (try? db.count()) ?? 0
         let store = db
@@ -679,6 +740,141 @@ private struct ShortcutRecorder: View {
             recording = false
             AppDelegate.shared.recordingShortcut = false
             AppDelegate.shared.applyHotkey()
+        }
+    }
+}
+
+private struct LarkxInstallGuideSheet: View {
+    @Binding var status: RichVideoDownloader.EnvironmentStatus
+    let onVerified: () -> Void
+    let onClose: () -> Void
+    @State private var feedback = ""
+
+    private var installCommands: String {
+        """
+        git clone https://github.com/ray204/lark-twin.git
+        cd lark-twin
+        uv venv && uv pip install -e .
+        .venv/bin/larkx auth qr
+        """
+    }
+
+    private func loginCommand(cliPath: String) -> String {
+        let escaped = cliPath.contains(" ") ? "\"\(cliPath)\"" : cliPath
+        return "\(escaped) auth qr"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: status.isReady ? "checkmark.circle.fill" : "video.badge.checkmark")
+                    .font(.system(size: 24))
+                    .foregroundStyle(status.isReady ? Color.green : Color.accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(headerTitle)
+                        .font(.headline)
+                    Text("当前状态：\(status.shortLabel)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            switch status {
+            case .notInstalled:
+                Text("飞书客户端对视频正片采用本地加密流缓存，开启「自动拉取飞书消息视频」需要先在本机安装开源工具 lark-twin（提供 larkx 命令）并扫码登录飞书。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("在终端依次执行：")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(installCommands)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                }
+                Text("如果不安装，纯图片、GIF 动图和文字仍可跨应用 ⌘V 直接粘贴；遇到视频时在飞书手动点一下「下载」也会自动关联。")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+
+            case .notLoggedIn(let cliPath):
+                Text("已检测到本机安装了 larkx（\(cliPath)），但尚未找到有效的飞书登录凭证（~/.larkx/credentials.json）。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("在终端执行以下命令并用飞书扫码登录：")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(loginCommand(cliPath: cliPath))
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                }
+
+            case .ready:
+                Text("已检测到有效的飞书登录凭证，现在可以自动并发拉取飞书复合消息里的视频。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+
+            if !feedback.isEmpty {
+                Text(feedback)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            HStack(spacing: 8) {
+                switch status {
+                case .notInstalled:
+                    Button("复制安装命令") {
+                        PasteEngine.copyText(installCommands)
+                        HUD.shared.show("已复制安装命令")
+                    }.pointingHand()
+                    Button("打开 GitHub") {
+                        NSWorkspace.shared.open(RichVideoDownloader.repoURL)
+                    }.pointingHand()
+                case .notLoggedIn(let cliPath):
+                    Button("复制登录命令") {
+                        PasteEngine.copyText(loginCommand(cliPath: cliPath))
+                        HUD.shared.show("已复制登录命令")
+                    }.pointingHand()
+                case .ready:
+                    EmptyView()
+                }
+                Button("打开终端") {
+                    if let terminalURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") {
+                        NSWorkspace.shared.openApplication(at: terminalURL, configuration: .init())
+                    }
+                }.pointingHand()
+                Spacer()
+                Button("取消") { onClose() }.pointingHand()
+                Button("重新检测") {
+                    let next = RichVideoDownloader.checkEnvironment()
+                    status = next
+                    if next.isReady {
+                        onVerified()
+                    } else {
+                        feedback = "仍未就绪：\(next.shortLabel)，请先完成上述步骤后再试。"
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .pointingHand()
+            }
+        }
+        .padding(20)
+        .frame(width: 500)
+    }
+
+    private var headerTitle: String {
+        switch status {
+        case .notInstalled: return "需要安装 lark-twin（larkx）以自动拉取飞书视频"
+        case .notLoggedIn: return "需要登录 larkx 飞书账号"
+        case .ready: return "larkx 环境已就绪"
         }
     }
 }
