@@ -72,7 +72,7 @@ final class DatabaseManager {
 
     init(root: URL = standardRoot) throws {
         self.root = root
-        for dir in ["", "images", "thumbs", "rich_images"] {
+        for dir in ["", "images", "thumbs", "rich_images", "rich_videos"] {
             try fm.createDirectory(
                 at: root.appendingPathComponent(dir), withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700])
@@ -167,6 +167,7 @@ final class DatabaseManager {
     }
     private func thumbURL(_ hash: String) -> URL { root.appendingPathComponent("thumbs/\(hash).jpg") }
     private var richImagesDir: URL { root.appendingPathComponent("rich_images", isDirectory: true) }
+    var richVideosDir: URL { root.appendingPathComponent("rich_videos", isDirectory: true) }
 
     func cacheRichImage(_ source: RichImageSource, compress: Bool = true, quality: Double = 0.88) -> String? {
         guard let raw = source.loadData(), !raw.isEmpty else { return nil }
@@ -189,11 +190,27 @@ final class DatabaseManager {
         return dest.path
     }
 
+    @discardableResult func attachMediaPath(_ path: String, toHash hash: String) throws -> Bool {
+        try transaction {
+            let rows = try query("SELECT id, paths FROM items WHERE hash=? AND kind='text'", [.str(hash)]) {
+                ($0.num(0), $0.str(1))
+            }
+            guard let (itemID, rawPaths) = rows.first else { return false }
+            var paths = (try? JSONDecoder().decode([String].self, from: Data(rawPaths.utf8))) ?? []
+            if paths.contains(path) { return false }
+            paths.append(path)
+            let encoded = String(decoding: try JSONEncoder().encode(paths), as: UTF8.self)
+            try run("UPDATE items SET paths=? WHERE id=?", [.str(encoded), .num(itemID)])
+            return true
+        }
+    }
+
     @discardableResult func backfillRecentRichImages(
         limit: Int = 40,
         compress: Bool = true,
         quality: Double = 0.88,
-        sdkStorageRoots: [URL]? = nil
+        sdkStorageRoots: [URL]? = nil,
+        videoSearchDirs: [URL]? = nil
     ) -> Int {
         lock.lock()
         let candidates = (try? query(
@@ -204,9 +221,35 @@ final class DatabaseManager {
         var updated = 0
         for (itemID, htmlData) in candidates {
             guard let htmlData else { continue }
-            let images = RichMediaExtractor.extractImages(html: htmlData, sdkStorageRoots: sdkStorageRoots)
-            guard !images.isEmpty else { continue }
-            let cached = images.compactMap { cacheRichImage($0, compress: compress, quality: quality) }
+            let blocks = RichMediaExtractor.extractBlocks(
+                html: htmlData, plainText: "", fallbackImagePaths: [],
+                sdkStorageRoots: sdkStorageRoots, videoSearchDirs: videoSearchDirs
+            )
+            var cached: [String] = []
+            for block in blocks {
+                switch block {
+                case .image(let img):
+                    if let p = cacheRichImage(img, compress: compress, quality: quality), !cached.contains(p) {
+                        cached.append(p)
+                    }
+                case .video(let vid):
+                    if let vp = vid.localPath, !cached.contains(vp) {
+                        cached.append(vp)
+                    }
+                    if let cover = vid.coverPath {
+                        let coverSrc = RichImageSource(
+                            localPath: cover, inlineData: nil,
+                            fileExtension: URL(fileURLWithPath: cover).pathExtension.lowercased(),
+                            dedupKey: "cover:\(cover)"
+                        )
+                        if let cp = cacheRichImage(coverSrc, compress: compress, quality: quality), !cached.contains(cp) {
+                            cached.append(cp)
+                        }
+                    }
+                case .text:
+                    break
+                }
+            }
             guard !cached.isEmpty,
                 let encoded = try? JSONEncoder().encode(cached),
                 let pathsJSON = String(data: encoded, encoding: .utf8)
@@ -630,6 +673,7 @@ final class DatabaseManager {
         let imagesDir = root.appendingPathComponent("images")
         let thumbsDir = root.appendingPathComponent("thumbs")
         let imgBytes = directoryBytes(imagesDir) + directoryBytes(thumbsDir) + directoryBytes(richImagesDir)
+            + directoryBytes(richVideosDir)
         let dbBytes =
             fileSize(root.appendingPathComponent("history.sqlite"))
             + fileSize(root.appendingPathComponent("history.sqlite-wal"))
@@ -729,11 +773,13 @@ final class DatabaseManager {
                 }
             }
         }
-        if let urls = try? fm.contentsOfDirectory(at: richImagesDir, includingPropertiesForKeys: [.fileSizeKey]) {
-            for url in urls {
-                if !validRichFiles.contains(url.lastPathComponent) {
-                    freed += fileSize(url)
-                    try? fm.removeItem(at: url)
+        for dir in [richImagesDir, richVideosDir] {
+            if let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey]) {
+                for url in urls {
+                    if !validRichFiles.contains(url.lastPathComponent) {
+                        freed += fileSize(url)
+                        try? fm.removeItem(at: url)
+                    }
                 }
             }
         }

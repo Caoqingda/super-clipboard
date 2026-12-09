@@ -30,6 +30,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private(set) var settings: AppSettings!
     private(set) var lanSync: LanSyncManager!
     private var clipboard: ClipboardMonitor?
+    private var smartPaste: SmartPasteInterceptor?
+    private var videoWatcher: VideoDownloadWatcher?
+    private var videoDownloader: RichVideoDownloader?
     private var hotkey: HotKeyManager?
     private var status: NSStatusItem?
     private var main: MainPanelController?
@@ -83,17 +86,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         ) { [weak self] _ in
             self?.rememberTarget()
             self?.applyHotkey()
+            self?.smartPaste?.syncWithSettings()
         }
         preferences = settings.$value.dropFirst().sink { [weak self] prefs in
             DispatchQueue.main.async {
                 self?.mini?.panel.alphaValue = prefs.opacity
                 self?.applyHotkey()
+                self?.smartPaste?.syncWithSettings()
             }
         }
         applyHotkey()
+        smartPaste = SmartPasteInterceptor(settings: settings)
+        smartPaste?.syncWithSettings()
+        videoDownloader = RichVideoDownloader()
+        videoWatcher = VideoDownloadWatcher { [weak self] itemHash, videoPath, spec in
+            guard let self else { return }
+            self.completeVideoAttachment(itemHash: itemHash, videoPath: videoPath, spec: spec)
+        }
         clipboard = ClipboardMonitor(
             db, settings, changed: { [weak self] in self?.changed() },
-            error: { HUD.shared.show($0.localizedDescription) })
+            error: { HUD.shared.show($0.localizedDescription) },
+            onUnresolvedRichVideos: { [weak self] itemHash, videos in
+                guard let self else { return }
+                let downloadable = videos.filter { !$0.mediaKey.isEmpty }
+                if RichVideoDownloader.isAvailable, !downloadable.isEmpty {
+                    self.startBatchVideoDownload(itemHash: itemHash, videos: downloadable, allowLarge: false)
+                } else {
+                    self.videoWatcher?.watch(itemHash: itemHash, unresolvedVideos: videos)
+                    let dur = videos.first?.formattedDuration ?? ""
+                    let durText = dur.isEmpty ? "" : "（\(dur)）"
+                    HUD.shared.show("检测到飞书视频\(durText)，在飞书点击下载后将自动关联", duration: 2.2)
+                }
+            })
         clipboard?.start()
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self, let db = self.db else { return }
@@ -113,6 +137,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func applicationWillTerminate(_ note: Notification) {
         lanSync?.stop()
+        videoWatcher?.stop()
+        videoDownloader?.cancelAll()
+        smartPaste?.stop()
         clipboard?.stop()
         timer?.invalidate()
         if let activation { NSWorkspace.shared.notificationCenter.removeObserver(activation) }
@@ -345,13 +372,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             {
                 let rich = PasteEngine.richPasteSteps(for: payload, imagesOnly: false)
                 if !rich.steps.isEmpty {
-                    let hud = rich.hasText
-                        ? "已粘贴图文（文字 + \(rich.imageCount) 张图）"
-                        : "已粘贴 \(rich.imageCount) 张图片"
                     deliverRichSteps(
                         rich.steps,
                         fallbackFiles: rich.fileFallbacks.isEmpty ? nil : rich.fileFallbacks,
-                        completionMessage: hud,
+                        completionMessage: rich.completionHUD,
                         mini: mini,
                         ids: [item.id]
                     )
@@ -369,13 +393,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let payload = try db.payload(item.id)
             let rich = PasteEngine.richPasteSteps(for: payload, imagesOnly: true)
             guard !rich.steps.isEmpty else {
-                HUD.shared.show("未找到可粘贴的内嵌图片")
+                HUD.shared.show("未找到可粘贴的内嵌媒体")
                 return
             }
+            let hud = rich.videoCount > 0
+                ? (rich.imageCount > 0 ? "已粘贴 \(rich.imageCount) 图 + \(rich.videoCount) 视频" : "已粘贴 \(rich.videoCount) 个视频")
+                : "已粘贴 \(rich.imageCount) 张图片"
             deliverRichSteps(
                 rich.steps,
                 fallbackFiles: rich.fileFallbacks.isEmpty ? nil : rich.fileFallbacks,
-                completionMessage: "已粘贴 \(rich.imageCount) 张图片",
+                completionMessage: hud,
                 mini: mini,
                 ids: [item.id]
             )
@@ -383,10 +410,151 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             HUD.shared.show(error.localizedDescription)
         }
     }
+    func pasteRichVideoKeyframes(_ item: ClipboardItem, frameCount: Int = 4, mini: Bool) {
+        do {
+            let payload = try db.payload(item.id)
+            HUD.shared.show("正在抽取关键帧…", duration: 1.5)
+            let itemID = item.id
+            Task { @MainActor [weak self] in
+                let result = await PasteEngine.richKeyframeSteps(for: payload, frameCount: frameCount)
+                guard let self else { return }
+                guard !result.steps.isEmpty, result.totalFrames > 0 else {
+                    HUD.shared.show("未找到本地视频文件，请先在飞书下载后再抽帧")
+                    return
+                }
+                let hud = result.hasText
+                    ? "已粘贴文字与 \(result.totalFrames) 张关键帧"
+                    : "已粘贴 \(result.totalFrames) 张关键帧"
+                self.deliverRichSteps(
+                    result.steps,
+                    fallbackFiles: nil,
+                    completionMessage: hud,
+                    mini: mini,
+                    ids: [itemID]
+                )
+            }
+        } catch {
+            HUD.shared.show(error.localizedDescription)
+        }
+    }
+    private static func formatVideoBytes(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
+    }
+
+    private func startBatchVideoDownload(
+        itemHash: String,
+        videos: [RichVideoSource],
+        allowLarge: Bool,
+        onComplete: ((Bool) -> Void)? = nil
+    ) {
+        guard !videos.isEmpty else {
+            onComplete?(false)
+            return
+        }
+        smartPaste?.setVideoDownloading(true)
+        let total = videos.count
+        let totalExpected = videos.reduce(Int64(0)) { $0 + max(0, $1.expectedSize) }
+        var completed = 0
+        var failed: [RichVideoSource] = []
+        var bytesByKey: [String: Int64] = [:]
+
+        func updateHUD(elapsed: TimeInterval) {
+            let title = total > 1 ? "正在复制视频（\(completed)/\(total)）" : "正在复制视频…"
+            let currentBytes = bytesByKey.values.reduce(Int64(0), +)
+            if currentBytes > 0 && totalExpected > 0 {
+                let frac = min(0.99, Double(currentBytes) / Double(totalExpected))
+                let pct = Int((frac * 100).rounded())
+                let detail = "\(Self.formatVideoBytes(currentBytes)) / \(Self.formatVideoBytes(totalExpected)) · \(pct)%"
+                HUD.shared.showProgress(title: title, detail: detail, fraction: frac)
+            } else {
+                let sizeStr = totalExpected > 0 ? Self.formatVideoBytes(totalExpected) : ""
+                let sec = max(0, Int(elapsed))
+                let detail = sizeStr.isEmpty ? "\(sec)s" : "\(sizeStr) · \(sec)s"
+                let frac: Double? = (total > 1 && completed > 0) ? (Double(completed) / Double(total)) : nil
+                HUD.shared.showProgress(title: title, detail: detail, fraction: frac)
+            }
+        }
+
+        updateHUD(elapsed: 0)
+
+        for vid in videos {
+            videoDownloader?.download(
+                video: vid,
+                into: db.richVideosDir,
+                allowLarge: allowLarge,
+                progress: { currentBytes, _, elapsed in
+                    bytesByKey[vid.mediaKey] = currentBytes
+                    updateHUD(elapsed: elapsed)
+                },
+                completion: { [weak self] result in
+                    guard let self else { return }
+                    switch result {
+                    case .success(let path):
+                        if vid.expectedSize > 0 {
+                            bytesByKey[vid.mediaKey] = vid.expectedSize
+                        }
+                        _ = try? self.db.attachMediaPath(path, toHash: itemHash)
+                        self.smartPaste?.attachDownloadedVideo(path: path)
+                        completed += 1
+                    case .failure:
+                        failed.append(vid)
+                    }
+
+                    if completed + failed.count >= total {
+                        self.smartPaste?.setVideoDownloading(false)
+                        self.changed()
+                        if failed.isEmpty {
+                            let label = total > 1 ? "已复制全部 \(completed) 个视频" : "视频已复制完成"
+                            HUD.shared.finishProgress(message: "\(label)，可直接 ⌘V 全部粘贴", duration: 2.5)
+                            onComplete?(true)
+                        } else {
+                            self.videoWatcher?.watch(itemHash: itemHash, unresolvedVideos: failed)
+                            let msg = completed > 0
+                                ? "已复制 \(completed)/\(total) 个视频，其余可在飞书点下载自动关联"
+                                : "自动拉取未成功，在飞书点下载后将自动关联"
+                            HUD.shared.finishProgress(message: msg, duration: 2.5)
+                            onComplete?(completed > 0)
+                        }
+                    } else {
+                        updateHUD(elapsed: 0)
+                    }
+                }
+            )
+        }
+    }
+
+    private func completeVideoAttachment(itemHash: String, videoPath: String, spec: RichVideoSource) {
+        do {
+            _ = try db.attachMediaPath(videoPath, toHash: itemHash)
+            smartPaste?.attachDownloadedVideo(path: videoPath)
+            changed()
+            let dur = spec.formattedDuration.isEmpty ? "" : "（\(spec.formattedDuration)）"
+            HUD.shared.finishProgress(message: "视频已就绪\(dur)，可直接 ⌘V 粘贴", duration: 2.2)
+        } catch {
+            HUD.shared.show(error.localizedDescription)
+        }
+    }
+
+    func fetchRichVideo(_ video: RichVideoSource, forItemHash hash: String, completion: @escaping (Bool) -> Void) {
+        guard RichVideoDownloader.isAvailable, !video.mediaKey.isEmpty else {
+            HUD.shared.show("请先在飞书点击下载该视频")
+            completion(false)
+            return
+        }
+        startBatchVideoDownload(itemHash: hash, videos: [video], allowLarge: true, onComplete: completion)
+    }
+
+    func pasteRichVideoFile(_ path: String, itemID: Int64, mini: Bool) {
+        guard FileManager.default.fileExists(atPath: path) else {
+            HUD.shared.show("本地视频文件不存在")
+            return
+        }
+        let item = NSPasteboardItem()
+        item.setString(URL(fileURLWithPath: path).absoluteString, forType: .fileURL)
+        deliver([item], mini: mini, ids: [itemID])
+    }
     func pasteRichSingleImage(_ source: RichImageSource, itemID: Int64, mini: Bool) {
-        guard let raw = source.loadData(),
-            let item = PasteEngine.imagePasteboardItem(fromData: raw, ext: source.fileExtension)
-        else {
+        guard let item = PasteEngine.imagePasteboardItem(from: source) else {
             HUD.shared.show("图片读取失败")
             return
         }

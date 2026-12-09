@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import CryptoKit
 import Foundation
 
@@ -15,9 +16,28 @@ struct RichImageSource: Equatable, Hashable {
     }
 }
 
+struct RichVideoSource: Equatable, Hashable {
+    let mediaKey: String
+    let localPath: String?
+    let coverPath: String?
+    let fileName: String
+    let expectedSize: Int64
+    let durationMs: Int
+    let dedupKey: String
+
+    var formattedDuration: String {
+        guard durationMs > 0 else { return "" }
+        let totalSeconds = max(1, (durationMs + 500) / 1000)
+        let mins = totalSeconds / 60
+        let secs = totalSeconds % 60
+        return String(format: "%02d:%02d", mins, secs)
+    }
+}
+
 enum RichBlock: Equatable {
     case text(String)
     case image(RichImageSource)
+    case video(RichVideoSource)
 }
 
 enum RichMediaExtractor {
@@ -27,8 +47,8 @@ enum RichMediaExtractor {
     private static let scriptStyleRegex = try! NSRegularExpression(
         pattern: #"<(script|style)\b[^>]*>[\s\S]*?</\1>"#, options: [.caseInsensitive]
     )
-    private static let imgTagRegex = try! NSRegularExpression(
-        pattern: #"<img\b[^>]*>"#, options: [.caseInsensitive]
+    private static let mediaTagRegex = try! NSRegularExpression(
+        pattern: #"<(?:img|video)\b[^>]*>"#, options: [.caseInsensitive]
     )
     private static let attrRegex = try! NSRegularExpression(
         pattern: #"([a-zA-Z0-9_:\-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))"#,
@@ -42,12 +62,17 @@ enum RichMediaExtractor {
     private static let multiNewlineRegex = try! NSRegularExpression(pattern: #"\n{3,}"#, options: [])
     private static let numericEntityRegex = try! NSRegularExpression(pattern: #"&#(x[0-9a-fA-F]+|[0-9]+);"#, options: [])
 
+    private static let videoExtensions: Set<String> = ["mp4", "mov", "m4v", "webm", "mkv"]
     private static let nativeHTMLRichBundles: Set<String> = [
         "com.electron.lark",
         "com.bytedance.feishu",
         "com.larksuite.lark",
         "com.electron.lark.helper",
     ]
+
+    static func isVideoPath(_ path: String) -> Bool {
+        videoExtensions.contains(URL(fileURLWithPath: path).pathExtension.lowercased())
+    }
 
     static func isNativeHTMLRichPasteTarget(bundleID: String?) -> Bool {
         guard let bundleID = bundleID?.lowercased(), !bundleID.isEmpty else { return false }
@@ -63,9 +88,46 @@ enum RichMediaExtractor {
         }
     }
 
+    static func defaultVideoSearchDirs(sdkStorageRoots: [URL]? = nil) -> [URL] {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        var dirs: [URL] = [
+            appSupport.appendingPathComponent("SuperClipboard/rich_videos", isDirectory: true),
+            home.appendingPathComponent("Downloads", isDirectory: true),
+            home.appendingPathComponent("Desktop", isDirectory: true),
+            home.appendingPathComponent("Movies", isDirectory: true),
+            appSupport.appendingPathComponent("LarkShell/screenshot", isDirectory: true),
+            appSupport.appendingPathComponent("Feishu/screenshot", isDirectory: true),
+            appSupport.appendingPathComponent("Lark/screenshot", isDirectory: true),
+        ]
+        for root in (sdkStorageRoots ?? defaultSDKStorageRoots()) {
+            guard let accounts = try? fm.contentsOfDirectory(
+                at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
+            ) else { continue }
+            for account in accounts {
+                dirs.append(account.appendingPathComponent("resources/medias", isDirectory: true))
+                dirs.append(account.appendingPathComponent("resources/files", isDirectory: true))
+            }
+        }
+        return dirs
+    }
+
     static func extractImages(html: Data, sdkStorageRoots: [URL]? = nil) -> [RichImageSource] {
         extractBlocks(html: html, plainText: "", fallbackImagePaths: [], sdkStorageRoots: sdkStorageRoots).compactMap {
             if case .image(let img) = $0 { return img }
+            return nil
+        }
+    }
+
+    static func extractVideos(
+        html: Data, sdkStorageRoots: [URL]? = nil, videoSearchDirs: [URL]? = nil
+    ) -> [RichVideoSource] {
+        extractBlocks(
+            html: html, plainText: "", fallbackImagePaths: [],
+            sdkStorageRoots: sdkStorageRoots, videoSearchDirs: videoSearchDirs
+        ).compactMap {
+            if case .video(let vid) = $0 { return vid }
             return nil
         }
     }
@@ -74,24 +136,35 @@ enum RichMediaExtractor {
         html: Data?,
         plainText: String,
         fallbackImagePaths: [String] = [],
-        sdkStorageRoots: [URL]? = nil
+        sdkStorageRoots: [URL]? = nil,
+        videoSearchDirs: [URL]? = nil
     ) -> [RichBlock] {
-        let validFallback = fallbackImagePaths.filter { FileManager.default.fileExists(atPath: $0) }
+        var seenFallback = Set<String>()
+        let existingFallbacks = fallbackImagePaths.filter { path in
+            let std = URL(fileURLWithPath: path).standardizedFileURL.path
+            return seenFallback.insert(std).inserted && FileManager.default.fileExists(atPath: path)
+        }
+        let fallbackVideos = existingFallbacks.filter { isVideoPath($0) }
+        let fallbackImages = existingFallbacks.filter { !isVideoPath($0) }
+
         guard let html, let raw = String(data: html, encoding: .utf8), !raw.isEmpty else {
-            return fallbackBlocks(plainText: plainText, imagePaths: validFallback)
+            return fallbackBlocks(plainText: plainText, imagePaths: fallbackImages, videoPaths: fallbackVideos)
         }
         let cleaned = sanitizeHTML(raw)
         let ns = cleaned as NSString
-        let matches = imgTagRegex.matches(in: cleaned, range: NSRange(location: 0, length: ns.length))
+        let matches = mediaTagRegex.matches(in: cleaned, range: NSRange(location: 0, length: ns.length))
         guard !matches.isEmpty else {
-            return fallbackBlocks(plainText: plainText, imagePaths: validFallback)
+            return fallbackBlocks(plainText: plainText, imagePaths: fallbackImages, videoPaths: fallbackVideos)
         }
 
         let roots = sdkStorageRoots ?? defaultSDKStorageRoots()
+        let vDirs = videoSearchDirs ?? defaultVideoSearchDirs(sdkStorageRoots: roots)
         var blocks: [RichBlock] = []
-        var seenImages = Set<String>()
+        var seenMedia = Set<String>()
+        var seenLocalPaths = Set<String>()
         var cursor = 0
         var resolvedImageIndex = 0
+        var resolvedVideoIndex = 0
 
         func appendText(_ slice: String) {
             let text = htmlFragmentToText(slice)
@@ -111,36 +184,67 @@ enum RichMediaExtractor {
             cursor = range.location + range.length
 
             let tag = ns.substring(with: range)
+            let isVideoTag = tag.lowercased().hasPrefix("<video")
             let attrs = parseAttributes(in: tag)
-            if let resolved = resolveImage(attrs: attrs, sdkStorageRoots: roots) {
-                if seenImages.insert(resolved.dedupKey).inserted {
-                    if resolvedImageIndex < validFallback.count {
-                        let cachedPath = validFallback[resolvedImageIndex]
-                        let ext = URL(fileURLWithPath: cachedPath).pathExtension.lowercased()
+
+            if isVideoTag {
+                let video = resolveVideo(
+                    attrs: attrs,
+                    fallbackVideoPath: resolvedVideoIndex < fallbackVideos.count ? fallbackVideos[resolvedVideoIndex] : nil,
+                    fallbackCoverPath: resolvedImageIndex < fallbackImages.count ? fallbackImages[resolvedImageIndex] : nil,
+                    sdkStorageRoots: roots,
+                    videoSearchDirs: vDirs
+                )
+                if let video, seenMedia.insert(video.dedupKey).inserted {
+                    if let lp = video.localPath {
+                        seenLocalPaths.insert(URL(fileURLWithPath: lp).standardizedFileURL.path)
+                    }
+                    if let cp = video.coverPath {
+                        seenLocalPaths.insert(URL(fileURLWithPath: cp).standardizedFileURL.path)
+                    }
+                    blocks.append(.video(video))
+                    if video.localPath != nil && resolvedVideoIndex < fallbackVideos.count {
+                        resolvedVideoIndex += 1
+                    }
+                    if video.coverPath != nil && resolvedImageIndex < fallbackImages.count {
+                        resolvedImageIndex += 1
+                    }
+                }
+            } else {
+                if let resolved = resolveImage(attrs: attrs, sdkStorageRoots: roots) {
+                    if seenMedia.insert(resolved.dedupKey).inserted {
+                        if resolvedImageIndex < fallbackImages.count {
+                            let cachedPath = fallbackImages[resolvedImageIndex]
+                            let ext = URL(fileURLWithPath: cachedPath).pathExtension.lowercased()
+                            seenLocalPaths.insert(URL(fileURLWithPath: cachedPath).standardizedFileURL.path)
+                            blocks.append(.image(RichImageSource(
+                                localPath: cachedPath,
+                                inlineData: nil,
+                                fileExtension: ext.isEmpty ? resolved.fileExtension : ext,
+                                dedupKey: "cached:\(cachedPath)"
+                            )))
+                        } else {
+                            if let lp = resolved.localPath {
+                                seenLocalPaths.insert(URL(fileURLWithPath: lp).standardizedFileURL.path)
+                            }
+                            blocks.append(.image(resolved))
+                        }
+                        resolvedImageIndex += 1
+                    }
+                } else if resolvedImageIndex < fallbackImages.count {
+                    let cachedPath = fallbackImages[resolvedImageIndex]
+                    let std = URL(fileURLWithPath: cachedPath).standardizedFileURL.path
+                    let ext = URL(fileURLWithPath: cachedPath).pathExtension.lowercased()
+                    if seenLocalPaths.insert(std).inserted && seenMedia.insert("cached:\(cachedPath)").inserted {
                         blocks.append(.image(RichImageSource(
                             localPath: cachedPath,
                             inlineData: nil,
-                            fileExtension: ext.isEmpty ? resolved.fileExtension : ext,
+                            fileExtension: ext.isEmpty ? "png" : ext,
                             dedupKey: "cached:\(cachedPath)"
                         )))
-                    } else {
-                        blocks.append(.image(resolved))
                     }
                     resolvedImageIndex += 1
                 }
-            } else if resolvedImageIndex < validFallback.count {
-                // Original source file may have been evicted from source app cache; use SuperClipboard's cached snapshot.
-                let cachedPath = validFallback[resolvedImageIndex]
-                let ext = URL(fileURLWithPath: cachedPath).pathExtension.lowercased()
-                if seenImages.insert("cached:\(cachedPath)").inserted {
-                    blocks.append(.image(RichImageSource(
-                        localPath: cachedPath,
-                        inlineData: nil,
-                        fileExtension: ext.isEmpty ? "png" : ext,
-                        dedupKey: "cached:\(cachedPath)"
-                    )))
-                }
-                resolvedImageIndex += 1
             }
         }
 
@@ -148,24 +252,44 @@ enum RichMediaExtractor {
             appendText(ns.substring(from: cursor))
         }
 
-        let hasAnyImage = blocks.contains {
-            if case .image = $0 { return true }
-            return false
+        let hasAnyMedia = blocks.contains {
+            switch $0 {
+            case .image, .video: return true
+            case .text: return false
+            }
         }
-        if !hasAnyImage {
-            return fallbackBlocks(plainText: plainText, imagePaths: validFallback)
+        if !hasAnyMedia {
+            return fallbackBlocks(plainText: plainText, imagePaths: fallbackImages, videoPaths: fallbackVideos)
         }
 
-        // If any cached fallback images remain beyond matched tags, append them.
-        if resolvedImageIndex < validFallback.count {
-            for cachedPath in validFallback[resolvedImageIndex...] {
-                if seenImages.insert("cached:\(cachedPath)").inserted {
+        if resolvedImageIndex < fallbackImages.count {
+            for cachedPath in fallbackImages[resolvedImageIndex...] {
+                let std = URL(fileURLWithPath: cachedPath).standardizedFileURL.path
+                if seenLocalPaths.insert(std).inserted && seenMedia.insert("cached:\(cachedPath)").inserted {
                     let ext = URL(fileURLWithPath: cachedPath).pathExtension.lowercased()
                     blocks.append(.image(RichImageSource(
                         localPath: cachedPath,
                         inlineData: nil,
                         fileExtension: ext.isEmpty ? "png" : ext,
                         dedupKey: "cached:\(cachedPath)"
+                    )))
+                }
+            }
+        }
+        if resolvedVideoIndex < fallbackVideos.count {
+            for vidPath in fallbackVideos[resolvedVideoIndex...] {
+                let std = URL(fileURLWithPath: vidPath).standardizedFileURL.path
+                if seenLocalPaths.insert(std).inserted && seenMedia.insert("videofile:\(vidPath)").inserted {
+                    let url = URL(fileURLWithPath: vidPath)
+                    let size = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                    blocks.append(.video(RichVideoSource(
+                        mediaKey: "",
+                        localPath: vidPath,
+                        coverPath: nil,
+                        fileName: url.lastPathComponent,
+                        expectedSize: size,
+                        durationMs: 0,
+                        dedupKey: "videofile:\(vidPath)"
                     )))
                 }
             }
@@ -184,8 +308,8 @@ enum RichMediaExtractor {
         return blocks
     }
 
-    private static func fallbackBlocks(plainText: String, imagePaths: [String]) -> [RichBlock] {
-        guard !imagePaths.isEmpty else { return [] }
+    private static func fallbackBlocks(plainText: String, imagePaths: [String], videoPaths: [String]) -> [RichBlock] {
+        guard !imagePaths.isEmpty || !videoPaths.isEmpty else { return [] }
         var blocks: [RichBlock] = []
         let trimmed = cleanPlainFallback(plainText)
         if !trimmed.isEmpty { blocks.append(.text(trimmed)) }
@@ -198,6 +322,19 @@ enum RichMediaExtractor {
                 dedupKey: "cached:\(path)"
             )))
         }
+        for path in videoPaths {
+            let url = URL(fileURLWithPath: path)
+            let size = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            blocks.append(.video(RichVideoSource(
+                mediaKey: "",
+                localPath: path,
+                coverPath: nil,
+                fileName: url.lastPathComponent,
+                expectedSize: size,
+                durationMs: 0,
+                dedupKey: "videofile:\(path)"
+            )))
+        }
         return blocks
     }
 
@@ -206,6 +343,7 @@ enum RichMediaExtractor {
         if trimmed.isEmpty { return "" }
         let stripped = trimmed
             .replacingOccurrences(of: "[图片]", with: "")
+            .replacingOccurrences(of: "[视频]", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return stripped.isEmpty ? "" : trimmed
     }
@@ -238,6 +376,183 @@ enum RichMediaExtractor {
             attrs[name] = decodeHTMLEntities(rawValue)
         }
         return attrs
+    }
+
+    static func resolveVideo(
+        attrs: [String: String],
+        fallbackVideoPath: String?,
+        fallbackCoverPath: String?,
+        sdkStorageRoots: [URL],
+        videoSearchDirs: [URL]
+    ) -> RichVideoSource? {
+        let fm = FileManager.default
+        let fileName = attrs["data-lark-video-name"] ?? ""
+        let expectedSize = Int64(attrs["data-lark-video-size"] ?? "") ?? 0
+        let durationMs = Int(attrs["data-lark-video-duration"] ?? attrs["data-duration"] ?? "") ?? 0
+        let mediaKey = attrs["data-key"] ?? attrs["data-media-key"] ?? ""
+
+        var localVideo: String? = nil
+        if let fb = fallbackVideoPath, fm.fileExists(atPath: fb) {
+            localVideo = fb
+        } else if let origin = attrs["data-origin-file"], origin.hasPrefix("/"), fm.fileExists(atPath: origin) {
+            localVideo = origin
+        } else if let src = attrs["src"], src.lowercased().hasPrefix("file://"),
+            let url = URL(string: src), url.isFileURL, fm.fileExists(atPath: url.path)
+        {
+            localVideo = url.path
+        } else {
+            localVideo = findLocalVideo(
+                fileName: fileName, mediaKey: mediaKey, expectedSize: expectedSize, searchDirs: videoSearchDirs
+            )
+        }
+
+        var coverPath: String? = nil
+        if let fbCover = fallbackCoverPath, fm.fileExists(atPath: fbCover) {
+            coverPath = fbCover
+        } else {
+            var coverKeys: [String] = []
+            if let k = attrs["data-crypto-token"], !k.isEmpty { coverKeys.append(k) }
+            if let k = attrs["data-media-crypto-token"], !k.isEmpty { coverKeys.append(k) }
+            if !coverKeys.isEmpty {
+                coverPath = findSDKCachedImage(keys: coverKeys, roots: sdkStorageRoots)
+            }
+        }
+
+        guard localVideo != nil || coverPath != nil || !fileName.isEmpty || expectedSize > 0 || !mediaKey.isEmpty else {
+            return nil
+        }
+
+        let displayName: String
+        if !fileName.isEmpty {
+            displayName = fileName
+        } else if let localVideo {
+            displayName = URL(fileURLWithPath: localVideo).lastPathComponent
+        } else {
+            displayName = "video.mp4"
+        }
+        let dedup = !mediaKey.isEmpty
+            ? "video:\(mediaKey)"
+            : (localVideo.map { "videofile:\($0)" } ?? "videoname:\(displayName):\(expectedSize)")
+        return RichVideoSource(
+            mediaKey: mediaKey,
+            localPath: localVideo,
+            coverPath: coverPath,
+            fileName: displayName,
+            expectedSize: expectedSize,
+            durationMs: durationMs,
+            dedupKey: dedup
+        )
+    }
+
+    static func findLocalVideo(
+        fileName: String, mediaKey: String = "", expectedSize: Int64, searchDirs: [URL]
+    ) -> String? {
+        let fm = FileManager.default
+        let cleanName = URL(fileURLWithPath: fileName).lastPathComponent
+
+        // 0. Cached auto-downloaded file by mediaKey (e.g. rich_videos/<mediaKey>.mp4)
+        if !mediaKey.isEmpty {
+            let safeKey = mediaKey.replacingOccurrences(of: "/", with: "_")
+            for dir in searchDirs {
+                for ext in ["mp4", "mov", "webm", "mkv"] {
+                    let candidate = dir.appendingPathComponent("\(safeKey).\(ext)").path
+                    if fm.fileExists(atPath: candidate) {
+                        return candidate
+                    }
+                }
+            }
+        }
+
+        // 1. Direct filename hit (fastest)
+        if !cleanName.isEmpty {
+            for dir in searchDirs {
+                let candidate = dir.appendingPathComponent(cleanName).path
+                if fm.fileExists(atPath: candidate) {
+                    return candidate
+                }
+            }
+        }
+
+        // 2. Duplicate suffix filename or exact/near-exact byte-size match
+        guard expectedSize > 0 || !cleanName.isEmpty else { return nil }
+        let stem = cleanName.isEmpty ? "" : URL(fileURLWithPath: cleanName).deletingPathExtension().lastPathComponent
+        let now = Date()
+        var bestNearMatch: (path: String, diff: Int64)?
+
+        for dir in searchDirs {
+            guard let urls = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            let isScreenshotDir = dir.lastPathComponent.lowercased() == "screenshot"
+            for url in urls {
+                let ext = url.pathExtension.lowercased()
+                guard videoExtensions.contains(ext) else { continue }
+                guard let vals = try? url.resourceValues(
+                    forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]
+                ), vals.isRegularFile == true, let sz = vals.fileSize else { continue }
+                let fileSize = Int64(sz)
+
+                if expectedSize > 0 && fileSize == expectedSize {
+                    return url.path
+                }
+                if !stem.isEmpty {
+                    let name = url.lastPathComponent
+                    if name.hasPrefix(stem + " (") || name.hasPrefix(stem + "-") {
+                        if expectedSize == 0 || abs(fileSize - expectedSize) <= max(16_384, expectedSize / 50) {
+                            return url.path
+                        }
+                    }
+                }
+                // Local screen-recorder source before slight remuxing on upload (< 2% diff, recent 24h)
+                if isScreenshotDir && expectedSize > 0 {
+                    let diff = abs(fileSize - expectedSize)
+                    let tolerance = max(16_384, expectedSize / 50)
+                    let mtime = vals.contentModificationDate ?? .distantPast
+                    if diff <= tolerance && now.timeIntervalSince(mtime) <= 86400 {
+                        if bestNearMatch == nil || diff < bestNearMatch!.diff {
+                            bestNearMatch = (url.path, diff)
+                        }
+                    }
+                }
+            }
+        }
+        return bestNearMatch?.path
+    }
+
+    static func extractVideoKeyframes(from videoURL: URL, count: Int = 4, maxDimension: CGFloat = 1440) async -> [Data] {
+        let asset = AVURLAsset(url: videoURL)
+        guard let duration = try? await asset.load(.duration) else { return [] }
+        let durationSeconds = CMTimeGetSeconds(duration)
+        guard durationSeconds.isFinite && durationSeconds > 0 else { return [] }
+
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: maxDimension, height: maxDimension)
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 0.4, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 0.4, preferredTimescale: 600)
+
+        let targetCount = max(1, min(8, count))
+        let fractions: [Double]
+        if targetCount == 1 {
+            fractions = [0.5]
+        } else {
+            fractions = (0..<targetCount).map { i in
+                0.08 + (0.84 * Double(i) / Double(targetCount - 1))
+            }
+        }
+
+        var frames: [Data] = []
+        for frac in fractions {
+            let t = CMTime(seconds: durationSeconds * frac, preferredTimescale: 600)
+            if let (cg, _) = try? await generator.image(at: t),
+                let png = try? QRCodeHelper.png(cg)
+            {
+                frames.append(png)
+            }
+        }
+        return frames
     }
 
     static func resolveImage(attrs: [String: String], sdkStorageRoots: [URL]) -> RichImageSource? {
@@ -383,7 +698,6 @@ enum RichMediaExtractor {
         }
         guard !imageDirs.isEmpty else { return nil }
 
-        // Build ordered unique keys: full-res base keys first, then raw keys.
         var orderedKeys: [String] = []
         var seen = Set<String>()
         for k in keys {
@@ -395,7 +709,6 @@ enum RichMediaExtractor {
         }
 
         let preferredExts = ["png", "jpg", "jpeg", "gif", "webp", "heic", ""]
-        // Fast O(1) direct existence checks first.
         for key in orderedKeys {
             for dir in imageDirs {
                 for ext in preferredExts {
@@ -408,7 +721,6 @@ enum RichMediaExtractor {
             }
         }
 
-        // Fallback: prefix scan for variants (e.g., <baseKey>_MIDDLE_WEBP.webp) preferring non-thumb.
         guard let primaryBase = orderedKeys.first else { return nil }
         var bestFallback: String?
         for dir in imageDirs {

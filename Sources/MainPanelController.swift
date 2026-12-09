@@ -277,13 +277,29 @@ final class HistoryState: ObservableObject {
                     ActionItem(title) { do { try body() } catch { HUD.shared.show(error.localizedDescription) } })
             }
             let rich = PasteEngine.richPasteSteps(for: p, imagesOnly: false)
-            if rich.imageCount > 0 {
-                let primaryTitle = rich.hasText
-                    ? "粘贴图文（文字 + \(rich.imageCount) 张图）"
-                    : "粘贴全部图片（\(rich.imageCount) 张）"
+            if rich.hasMedia {
+                let primaryTitle: String
+                if rich.videoCount > 0 {
+                    primaryTitle = rich.hasText
+                        ? "粘贴文字与视频（\(rich.videoCount) 个）"
+                        : "粘贴视频（\(rich.videoCount) 个）"
+                } else {
+                    primaryTitle = rich.hasText
+                        ? "粘贴图文（文字 + \(rich.imageCount) 张图）"
+                        : "粘贴全部图片（\(rich.imageCount) 张）"
+                }
                 action(primaryTitle) { AppDelegate.shared.paste(item, plain: false, mini: self.mini) }
-                action("仅粘贴图片（\(rich.imageCount) 张）") {
-                    AppDelegate.shared.pasteRichImagesOnly(item, mini: self.mini)
+                if rich.videoCount > 0 {
+                    action("抽关键帧贴图（文字 + 4 帧）") {
+                        AppDelegate.shared.pasteRichVideoKeyframes(item, frameCount: 4, mini: self.mini)
+                    }
+                    action("仅粘贴视频（\(rich.videoCount) 个）") {
+                        AppDelegate.shared.pasteRichImagesOnly(item, mini: self.mini)
+                    }
+                } else {
+                    action("仅粘贴图片（\(rich.imageCount) 张）") {
+                        AppDelegate.shared.pasteRichImagesOnly(item, mini: self.mini)
+                    }
                 }
                 action("仅粘贴纯文本") { AppDelegate.shared.paste(item, plain: true, mini: self.mini) }
                 if p.html != nil {
@@ -378,7 +394,7 @@ final class HistoryState: ObservableObject {
                 return
             }
             let hasRichMixed = !plain && payloads.contains {
-                $0.kind == .text && PasteEngine.richPasteSteps(for: $0, imagesOnly: false).imageCount > 0
+                $0.kind == .text && PasteEngine.richPasteSteps(for: $0, imagesOnly: false).hasMedia
             }
             if payloads.allSatisfy({ $0.kind == .text }) && !hasRichMixed {
                 let text = payloads.map(\.plain).joined(separator: separator)

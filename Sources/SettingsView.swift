@@ -148,6 +148,10 @@ struct SettingsView: View {
                         }
                         Section("全局快捷键") { ShortcutRecorder(settings: settings) }
                         Section("权限与自动粘贴") {
+                            Toggle("跨应用 ⌘V 自动粘贴图文", isOn: $settings.value.smartRichPasteOnCmdV).pointingHand()
+                            Text("复制飞书等富文本图文消息后，切到其他应用直接按 ⌘V 自动依次粘贴文字与全部内嵌图片（飞书内仍保留原生格式；⇧⌘V 纯文本粘贴不受影响）。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                             LabeledContent("辅助功能权限", value: trusted ? "已授权" : "待授权")
                             Button("打开辅助功能设置") {
                                 NSWorkspace.shared.open(

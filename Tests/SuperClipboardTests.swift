@@ -526,6 +526,55 @@ struct SuperClipboardTestRunner {
             )
             check(blocks4.count == 3, "expected 3 blocks for file:// + data URI, got \(blocks4.count)")
 
+            // Pattern 5: Feishu <video> resolves cover image + local .mp4 by filename/size + DB attachMediaPath
+            let downloadsDir = dir.appendingPathComponent("Downloads", isDirectory: true)
+            try FileManager.default.createDirectory(at: downloadsDir, withIntermediateDirectories: true)
+            let fakeMP4 = downloadsDir.appendingPathComponent("c83bdd9b-test.mp4")
+            let mp4Payload = Data(repeating: 0x42, count: 4096)
+            try mp4Payload.write(to: fakeMP4)
+
+            let html5 = """
+            <div><span>1分钟后是复现出来的录屏</span><figure><section class="videoContent"><video data-key="file_v3_vid1" data-crypto-token="img_v3_aaa" data-lark-video-name="c83bdd9b-test.mp4" data-lark-video-size="4096" data-lark-video-duration="91333" data-lark-video-mime="video/mp4"></video></section></figure></div>
+            """
+            let blocks5 = RichMediaExtractor.extractBlocks(
+                html: Data(html5.utf8), plainText: "1分钟后是复现出来的录屏",
+                sdkStorageRoots: [sdkRoot], videoSearchDirs: [downloadsDir]
+            )
+            check(blocks5.count == 2, "expected 2 blocks for Feishu video, got \(blocks5.count)")
+            if blocks5.count == 2, case .video(let vid) = blocks5[1] {
+                let gotVid = URL(fileURLWithPath: vid.localPath ?? "").resolvingSymlinksInPath().path
+                let expVid = fakeMP4.resolvingSymlinksInPath().path
+                check(gotVid == expVid, "expected matched local mp4 path, got \(gotVid)")
+                let gotCov = URL(fileURLWithPath: vid.coverPath ?? "").resolvingSymlinksInPath().path
+                let expCov = origin1.resolvingSymlinksInPath().path
+                check(gotCov == expCov, "expected video cover image resolved")
+                check(vid.formattedDuration == "01:31", "expected duration 01:31, got \(vid.formattedDuration)")
+            } else { check(false, "expected resolved video block for pattern 5") }
+
+            // Unresolved video when downloads dir is empty
+            let emptyDir = dir.appendingPathComponent("EmptyDownloads", isDirectory: true)
+            try FileManager.default.createDirectory(at: emptyDir, withIntermediateDirectories: true)
+            let blocks5Unresolved = RichMediaExtractor.extractBlocks(
+                html: Data(html5.utf8), plainText: "1分钟后是复现出来的录屏",
+                sdkStorageRoots: [sdkRoot], videoSearchDirs: [emptyDir]
+            )
+            if blocks5Unresolved.count == 2, case .video(let unresolvedVid) = blocks5Unresolved[1] {
+                check(unresolvedVid.localPath == nil, "expected nil localPath before download")
+                check(unresolvedVid.coverPath != nil, "expected coverPath even before download")
+            } else { check(false, "expected unresolved video block") }
+
+            // Duplicate fallback video paths MUST NOT produce duplicate video blocks
+            let blocks5Dedup = RichMediaExtractor.extractBlocks(
+                html: Data(html5.utf8), plainText: "1分钟后是复现出来的录屏",
+                fallbackImagePaths: [fakeMP4.path, fakeMP4.path],
+                sdkStorageRoots: [sdkRoot], videoSearchDirs: [emptyDir]
+            )
+            let dedupVids = blocks5Dedup.filter {
+                if case .video = $0 { return true }
+                return false
+            }
+            check(dedupVids.count == 1, "expected exactly 1 video block even with duplicate fallbacks, got \(dedupVids.count)")
+
             // Target bundle detection
             check(RichMediaExtractor.isNativeHTMLRichPasteTarget(bundleID: "com.electron.lark"), "Lark should keep native HTML")
             check(!RichMediaExtractor.isNativeHTMLRichPasteTarget(bundleID: "com.example.chat"), "Non-Lark apps should expand rich sequence")

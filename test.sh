@@ -9,7 +9,7 @@ trap 'rm -rf "$stage"' EXIT
 swiftc -swift-version 5 -warnings-as-errors -target "${arch}-apple-macosx14.0" \
   -parse-as-library \
   -framework AppKit -framework SwiftUI -framework Carbon -framework CoreImage \
-  -framework Network -framework NaturalLanguage -lsqlite3 \
+  -framework AVFoundation -framework Network -framework NaturalLanguage -lsqlite3 \
   "$project/Sources/Models.swift" \
   "$project/Sources/QRCodeHelper.swift" \
   "$project/Sources/RichMediaExtractor.swift" \

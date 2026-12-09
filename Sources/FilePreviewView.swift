@@ -224,7 +224,7 @@ private struct StaticImageFilePreview: View {
     }
 }
 
-private struct AnimatedImagePreview: NSViewRepresentable {
+struct AnimatedImagePreview: NSViewRepresentable {
     let url: URL
 
     final class Container: NSView {
@@ -282,7 +282,7 @@ private struct AnimatedImagePreview: NSViewRepresentable {
     }
 }
 
-private struct SilentVideoPreview: NSViewRepresentable {
+struct SilentVideoPreview: NSViewRepresentable {
     let url: URL
 
     final class Coordinator {

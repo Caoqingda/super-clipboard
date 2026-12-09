@@ -26,6 +26,7 @@ final class ClipboardMonitor {
     private let settings: AppSettings
     private let changed: () -> Void
     private let onError: (Error) -> Void
+    private let onUnresolvedRichVideos: ((String, [RichVideoSource]) -> Void)?
     private var timer: Timer?
     private var last = NSPasteboard.general.changeCount
     private var busy = false
@@ -35,12 +36,14 @@ final class ClipboardMonitor {
     private var capturesSinceQuotaCheck = 0
     init(
         _ store: DatabaseManager, _ settings: AppSettings, changed: @escaping () -> Void,
-        error: @escaping (Error) -> Void
+        error: @escaping (Error) -> Void,
+        onUnresolvedRichVideos: ((String, [RichVideoSource]) -> Void)? = nil
     ) {
         self.store = store
         self.settings = settings
         self.changed = changed
         self.onError = error
+        self.onUnresolvedRichVideos = onUnresolvedRichVideos
     }
     func start() {
         recognition.async { [weak self] in
@@ -156,16 +159,51 @@ final class ClipboardMonitor {
                             pb.string(forType: .string)
                             ?? rtf.flatMap { NSAttributedString(rtf: $0, documentAttributes: nil)?.string }
                             ?? ""
-                        let extractedImages = rawHTML.map { RichMediaExtractor.extractImages(html: $0) } ?? []
-                        let cachedRichPaths = extractedImages.compactMap {
-                            self.store.cacheRichImage(
-                                $0, compress: prefs.compressImages, quality: prefs.imageCompressionQuality)
+                        let richBlocks = rawHTML.map { RichMediaExtractor.extractBlocks(html: $0, plainText: value) } ?? []
+                        var cachedRichPaths: [String] = []
+                        var unresolvedVideos: [RichVideoSource] = []
+                        var resolvedVideoCount = 0
+                        for block in richBlocks {
+                            switch block {
+                            case .image(let img):
+                                if let p = self.store.cacheRichImage(
+                                    img, compress: prefs.compressImages, quality: prefs.imageCompressionQuality
+                                ), !cachedRichPaths.contains(p) {
+                                    cachedRichPaths.append(p)
+                                }
+                            case .video(let vid):
+                                if let vp = vid.localPath, !cachedRichPaths.contains(vp) {
+                                    cachedRichPaths.append(vp)
+                                    resolvedVideoCount += 1
+                                } else if vid.localPath != nil {
+                                    resolvedVideoCount += 1
+                                } else {
+                                    unresolvedVideos.append(vid)
+                                }
+                                if let cover = vid.coverPath {
+                                    let coverSrc = RichImageSource(
+                                        localPath: cover, inlineData: nil,
+                                        fileExtension: URL(fileURLWithPath: cover).pathExtension.lowercased(),
+                                        dedupKey: "cover:\(cover)"
+                                    )
+                                    if let cp = self.store.cacheRichImage(
+                                        coverSrc, compress: prefs.compressImages, quality: prefs.imageCompressionQuality
+                                    ), !cachedRichPaths.contains(cp) {
+                                        cachedRichPaths.append(cp)
+                                    }
+                                }
+                            case .text:
+                                break
+                            }
                         }
                         let trimmedValue = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if trimmedValue.isEmpty && cachedRichPaths.isEmpty {
+                        if trimmedValue.isEmpty && cachedRichPaths.isEmpty && unresolvedVideos.isEmpty {
                             return
                         }
-                        if trimmedValue.isEmpty && cachedRichPaths.count == 1,
+                        let onlySingleImage = trimmedValue.isEmpty && cachedRichPaths.count == 1
+                            && unresolvedVideos.isEmpty && !RichMediaExtractor.isVideoPath(cachedRichPaths[0])
+                        var pendingUnresolvedVideos: [RichVideoSource] = []
+                        if onlySingleImage,
                             let onlyRaw = try? Data(contentsOf: URL(fileURLWithPath: cachedRichPaths[0]), options: .mappedIfSafe),
                             let src = CGImageSourceCreateWithData(onlyRaw as CFData, nil),
                             let info = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
@@ -186,6 +224,21 @@ final class ClipboardMonitor {
                         } else {
                             payload = .text(
                                 value, rtf: rtf, html: html, files: cachedRichPaths, app: name, bundle: sourceID)
+                            pendingUnresolvedVideos = unresolvedVideos
+                        }
+                        if !pendingUnresolvedVideos.isEmpty {
+                            let hash = payload.hash
+                            let pending = pendingUnresolvedVideos
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                                self.onUnresolvedRichVideos?(hash, pending)
+                            }
+                        } else if resolvedVideoCount > 0 {
+                            let msg = resolvedVideoCount > 1
+                                ? "全部 \(resolvedVideoCount) 个视频已就绪（命中缓存），可直接 ⌘V 粘贴"
+                                : "视频已就绪（命中缓存），可直接 ⌘V 粘贴"
+                            DispatchQueue.main.async {
+                                HUD.shared.show(msg, duration: 2.0)
+                            }
                         }
                     }
                     guard pb.changeCount == version else { return }

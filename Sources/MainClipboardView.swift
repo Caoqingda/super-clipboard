@@ -1093,6 +1093,7 @@ private struct PreviewPane: View {
     @State private var detail: ClipPayload?
     @State private var image: NSImage?
     @State private var richImages: [(source: RichImageSource, preview: NSImage?)] = []
+    @State private var richVideos: [(source: RichVideoSource, cover: NSImage?)] = []
     @State private var activeFileIndex = 0
     @State private var draft = ""
     @State private var lineCopy = false
@@ -1131,7 +1132,7 @@ private struct PreviewPane: View {
                     case .text:
                         if model.editing {
                             TextEditor(text: $draft).font(.body).padding(10)
-                        } else if !richImages.isEmpty {
+                        } else if !richImages.isEmpty || !richVideos.isEmpty {
                             ScrollView {
                                 VStack(alignment: .leading, spacing: 12) {
                                     let trimmedBody = p.body.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1147,18 +1148,147 @@ private struct PreviewPane: View {
                                                 in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                                             )
                                     }
-                                    HStack(spacing: 6) {
-                                        Label("内嵌图片（\(richImages.count) 张）", systemImage: "photo.on.rectangle.angled")
-                                            .font(.system(size: 11.5, weight: .semibold))
-                                            .foregroundStyle(.secondary)
-                                        Spacer(minLength: 0)
-                                        Text("回车自动按顺序粘贴图文")
-                                            .font(.system(size: 10.5))
-                                            .foregroundStyle(.tertiary)
+                                    if !richVideos.isEmpty {
+                                        HStack(spacing: 6) {
+                                            Label("内嵌视频（\(richVideos.count) 个）", systemImage: "video")
+                                                .font(.system(size: 11.5, weight: .semibold))
+                                                .foregroundStyle(.secondary)
+                                            Spacer(minLength: 0)
+                                            Text(richVideos.contains(where: { $0.source.localPath != nil })
+                                                ? "回车粘贴文字+视频，或抽关键帧贴图"
+                                                : "在飞书点击下载后自动关联原视频")
+                                                .font(.system(size: 10.5))
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                        ForEach(Array(richVideos.enumerated()), id: \.offset) { idx, entry in
+                                            let v = entry.source
+                                            VStack(alignment: .leading, spacing: 7) {
+                                                if let path = v.localPath, FileManager.default.fileExists(atPath: path) {
+                                                    SilentVideoPreview(url: URL(fileURLWithPath: path))
+                                                        .frame(maxWidth: .infinity)
+                                                        .frame(height: 220)
+                                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                                        .overlay {
+                                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
+                                                        }
+                                                        .onDrag {
+                                                            NSItemProvider(contentsOf: URL(fileURLWithPath: path))
+                                                                ?? NSItemProvider()
+                                                        }
+                                                } else if let cover = entry.cover {
+                                                    ZStack {
+                                                        Image(nsImage: cover)
+                                                            .resizable()
+                                                            .interpolation(.high)
+                                                            .scaledToFit()
+                                                            .frame(maxWidth: .infinity, maxHeight: 220)
+                                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                                        Image(systemName: "play.circle.fill")
+                                                            .font(.system(size: 38))
+                                                            .foregroundStyle(.white.opacity(0.9))
+                                                            .shadow(radius: 4)
+                                                    }
+                                                }
+                                                HStack(spacing: 6) {
+                                                    Text("视频 \(idx + 1)")
+                                                        .font(.system(size: 10.5, weight: .medium))
+                                                        .foregroundStyle(.secondary)
+                                                    if !v.formattedDuration.isEmpty {
+                                                        Text(v.formattedDuration)
+                                                            .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                                                            .monospacedDigit()
+                                                            .foregroundStyle(Color.accentColor)
+                                                            .padding(.horizontal, 5)
+                                                            .padding(.vertical, 1)
+                                                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                                    }
+                                                    if v.localPath != nil {
+                                                        Text("已关联本地视频")
+                                                            .font(.system(size: 10))
+                                                            .foregroundStyle(.green)
+                                                    } else if RichVideoDownloader.isAvailable && !v.mediaKey.isEmpty {
+                                                        Text("待拉取原视频")
+                                                            .font(.system(size: 10))
+                                                            .foregroundStyle(.orange)
+                                                    } else {
+                                                        Text("未下载（点飞书下载可自动关联）")
+                                                            .font(.system(size: 10))
+                                                            .foregroundStyle(.orange)
+                                                    }
+                                                    Spacer(minLength: 0)
+                                                    if let path = v.localPath, FileManager.default.fileExists(atPath: path) {
+                                                        Button("抽 4 帧贴图") {
+                                                            AppDelegate.shared.pasteRichVideoKeyframes(
+                                                                item, frameCount: 4, mini: model.mini)
+                                                        }
+                                                        .buttonStyle(PanelPill())
+                                                        .controlSize(.mini)
+                                                        .pointingHand()
+                                                        Button("复制视频") {
+                                                            PasteEngine.copyFile(path: path)
+                                                        }
+                                                        .buttonStyle(PanelPill())
+                                                        .controlSize(.mini)
+                                                        .pointingHand()
+                                                        Button("粘贴视频") {
+                                                            AppDelegate.shared.pasteRichVideoFile(
+                                                                path, itemID: item.id, mini: model.mini)
+                                                        }
+                                                        .buttonStyle(PanelPill())
+                                                        .controlSize(.mini)
+                                                        .pointingHand()
+                                                    } else if RichVideoDownloader.isAvailable && !v.mediaKey.isEmpty {
+                                                        Button("拉取原视频") {
+                                                            AppDelegate.shared.fetchRichVideo(v, forItemHash: p.hash) { _ in }
+                                                        }
+                                                        .buttonStyle(PanelPill())
+                                                        .controlSize(.mini)
+                                                        .pointingHand()
+                                                    }
+                                                }
+                                            }
+                                            .padding(8)
+                                            .background(
+                                                Color.primary.opacity(0.025),
+                                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            )
+                                            .overlay {
+                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                    .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5)
+                                            }
+                                        }
+                                    }
+                                    if !richImages.isEmpty {
+                                        HStack(spacing: 6) {
+                                            Label("内嵌图片（\(richImages.count) 张）", systemImage: "photo.on.rectangle.angled")
+                                                .font(.system(size: 11.5, weight: .semibold))
+                                                .foregroundStyle(.secondary)
+                                            Spacer(minLength: 0)
+                                            Text("回车自动按顺序粘贴图文")
+                                                .font(.system(size: 10.5))
+                                                .foregroundStyle(.tertiary)
+                                        }
                                     }
                                     ForEach(Array(richImages.enumerated()), id: \.offset) { idx, entry in
+                                        let isGIF = entry.source.fileExtension.lowercased() == "gif"
                                         VStack(alignment: .leading, spacing: 6) {
-                                            if let img = entry.preview {
+                                            if isGIF, let path = entry.source.localPath,
+                                                FileManager.default.fileExists(atPath: path)
+                                            {
+                                                AnimatedImagePreview(url: URL(fileURLWithPath: path))
+                                                    .frame(maxWidth: .infinity)
+                                                    .frame(height: 220)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                                    .overlay {
+                                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                            .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
+                                                    }
+                                                    .onDrag {
+                                                        NSItemProvider(contentsOf: URL(fileURLWithPath: path))
+                                                            ?? NSItemProvider()
+                                                    }
+                                            } else if let img = entry.preview {
                                                 Image(nsImage: img)
                                                     .resizable()
                                                     .interpolation(.high)
@@ -1181,6 +1311,14 @@ private struct PreviewPane: View {
                                                 Text("图 \(idx + 1)")
                                                     .font(.system(size: 10.5, weight: .medium))
                                                     .foregroundStyle(.secondary)
+                                                if isGIF {
+                                                    Text("GIF")
+                                                        .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                                                        .foregroundStyle(Color.accentColor)
+                                                        .padding(.horizontal, 5)
+                                                        .padding(.vertical, 1)
+                                                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                                }
                                                 if let img = entry.preview {
                                                     Text("\(Int(img.size.width)) × \(Int(img.size.height))")
                                                         .font(.system(size: 10))
@@ -1317,7 +1455,7 @@ private struct PreviewPane: View {
             } else {
                 Spacer()
             }
-            if detail?.kind != .file && richImages.isEmpty {
+            if detail?.kind != .file && richImages.isEmpty && richVideos.isEmpty {
                 Spacer(minLength: 0)
             }
             PanelHairline()
@@ -1347,7 +1485,18 @@ private struct PreviewPane: View {
                 Button("取消") { model.editing = false }
                 Button("保存") { save() }.buttonStyle(.borderedProminent).pointingHand()
             } else {
-                if !richImages.isEmpty {
+                if richVideos.contains(where: { $0.source.localPath != nil }) {
+                    Button {
+                        AppDelegate.shared.paste(item, plain: false, mini: model.mini)
+                    } label: {
+                        Label("贴文字+视频", systemImage: "video.badge.plus")
+                    }.help("依次粘贴文字与视频文件")
+                    Button {
+                        AppDelegate.shared.pasteRichVideoKeyframes(item, frameCount: 4, mini: model.mini)
+                    } label: {
+                        Label("抽帧贴图", systemImage: "rectangle.grid.2x2")
+                    }.help("抽取 4 张视频关键帧并与文字一起粘贴")
+                } else if !richImages.isEmpty {
                     Button {
                         AppDelegate.shared.paste(item, plain: false, mini: model.mini)
                     } label: {
@@ -1428,6 +1577,11 @@ private struct PreviewPane: View {
             ? "\(item.bytes) B" : ByteCountFormatter.string(fromByteCount: Int64(item.bytes), countStyle: .file)
         switch item.kind {
         case .text:
+            if !richVideos.isEmpty {
+                let resolved = richVideos.filter { $0.source.localPath != nil }.count
+                let statusTag = resolved > 0 ? "已关联 \(resolved)/\(richVideos.count) 视频" : "待下载视频"
+                return "图文视频 · \(detail?.body.count ?? 0) 字符 · \(statusTag)"
+            }
             if !richImages.isEmpty {
                 return "图文混合 · \(detail?.body.count ?? 0) 字符 · \(richImages.count) 张图"
             }
@@ -1441,12 +1595,16 @@ private struct PreviewPane: View {
             let db = model.db
             let id = item.id
             let job = Task.detached(priority: .userInitiated) {
-                () throws -> (ClipPayload, NSImage?, [(source: RichImageSource, preview: NSImage?)]) in
+                () throws -> (
+                    ClipPayload, NSImage?, [(source: RichImageSource, preview: NSImage?)],
+                    [(source: RichVideoSource, cover: NSImage?)]
+                ) in
                 try Task.checkCancellation()
                 let p = try db.payload(id)
                 try Task.checkCancellation()
                 var image: NSImage?
                 var rich: [(source: RichImageSource, preview: NSImage?)] = []
+                var videos: [(source: RichVideoSource, cover: NSImage?)] = []
                 if p.kind == .image {
                     image = NSImage(contentsOf: db.imageURL(p.hash))
                 } else if p.kind == .text {
@@ -1468,8 +1626,23 @@ private struct PreviewPane: View {
                         }
                         return (src, preview)
                     }
+                    let vidSources = blocks.compactMap { block -> RichVideoSource? in
+                        if case .video(let vid) = block { return vid }
+                        return nil
+                    }
+                    videos = vidSources.map { vid in
+                        let coverImg: NSImage?
+                        if let cp = vid.coverPath,
+                            let cg = DatabaseManager.scaled(URL(fileURLWithPath: cp), limit: 960)
+                        {
+                            coverImg = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                        } else {
+                            coverImg = nil
+                        }
+                        return (vid, coverImg)
+                    }
                 }
-                return (p, image, rich)
+                return (p, image, rich, videos)
             }
             let result = try await withTaskCancellationHandler(
                 operation: { try await job.value }, onCancel: { job.cancel() })
@@ -1477,6 +1650,7 @@ private struct PreviewPane: View {
             detail = result.0
             image = result.1
             richImages = result.2
+            richVideos = result.3
             activeFileIndex = 0
             failure = nil
         } catch { if !Task.isCancelled { failure = error.localizedDescription } }
